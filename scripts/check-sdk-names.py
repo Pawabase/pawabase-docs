@@ -20,7 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 JS = Path(os.environ.get("PAWABASE_JS_SRC", "~/sillo.build/_split/js/src")).expanduser()
 PY = Path(os.environ.get("PAWABASE_PY_SRC", "~/sillo.build/_split/python/client/pawabase")).expanduser()
-IAC = Path(os.environ.get("PAWABASE_IAC_SRC", "~/sillo.build/_split/python-iac")).expanduser()
 
 FENCE = re.compile(r"```(typescript|ts|tsx|javascript|js|python|py)[^\n]*\n(.*?)```", re.S)
 CALL = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)\s*[(<]")
@@ -47,7 +46,7 @@ sqrt home formData getResponse toLocaleString PyJWKClient get_signing_key_from_j
 
 def sdk_names() -> set[str]:
     names: set[str] = set()
-    for base, pattern in ((JS, "*.ts"), (PY, "*.py"), (IAC, "*.py")):
+    for base, pattern in ((JS, "*.ts"), (PY, "*.py")):
         for file in base.rglob(pattern):
             text = file.read_text(errors="ignore")
             names.update(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", text))
