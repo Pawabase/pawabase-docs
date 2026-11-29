@@ -1,0 +1,360 @@
+---
+title: "Flow recipes"
+description: "Complete, deployable .pwa for the jobs flows do most: one-per-person records, payment webhooks that are safe to retry, paged lists, approvals, cached outside calls, nightly digests, reacting to events and moving money without races."
+icon: "chef-hat"
+---
+
+Each recipe is complete: the tables, rules, routes and flows it needs, in one file you can deploy as it is. Rename the tables to suit your app.
+
+## One per person
+
+A user may have one profile. Opening it twice returns the same one rather than making a second.
+
+```pwa profiles.pwa
+resource profiles {
+    description: "One profile per signed-in person"
+    fields {
+        user_id       string  required  unique
+        display_name  string  required  max_length=80
+        bio           text    max_length=1000
+    }
+    owner_field: "user_id"
+    operations: {
+        get: { enabled: true, policy: owner("user_id") }
+        update: { enabled: true, policy: owner("user_id") }
+    }
+}
+
+route POST "/me/profile" {
+    handler: "open_profile"
+    policy: "authenticated"
+    input_fields: [{ name: "display_name", type: "string", required: true, max_length: 80 }]
+}
+
+flow open_profile {
+    on request
+    mine = profiles.list(where: { user_id: auth.user_id }, limit: 1)
+    if mine.data is empty {
+        profile = profiles.create({ user_id: auth.user_id, display_name: input.body.display_name })
+        return 201 profile
+    } else {
+        return 200 mine.data.0
+    }
+}
+```
+
+Two calls at the same instant could both find nothing and both try to create. The `unique` on `user_id` makes the second `create` fail, so there is never more than one row, whatever the timing.
+
+## A payment webhook that is safe to retry
+
+Payment providers send the same notification more than once. The flow records each payment once and marks the order paid once.
+
+```pwa payments.pwa
+secret PAYSTACK_SECRET_KEY { description: "Paystack secret key, used to verify webhooks" }
+
+resource orders {
+    fields {
+        reference  string   required  unique
+        status     string   required  default="pending"  enum=["pending", "paid", "failed"]
+        total      integer  required  minimum=0
+        email      email    required
+    }
+}
+
+resource payments {
+    fields {
+        reference  string   required  unique
+        amount     integer  required
+        order_id   string   required
+    }
+}
+
+inbound_hook paystack {
+    description: "Paystack events"
+    verification: "hmac-sha512"
+    signature_header: "x-paystack-signature"
+    target_type: "flow"
+    target: "paystack_event"
+}
+
+flow paystack_event {
+    on webhook "paystack"
+    if input.body.event == "charge.success" {
+        found = orders.list(where: { reference: input.body.data.reference }, limit: 1)
+        if found.data is empty {
+            return 200 { ignored: "unknown order" }
+        } else {
+            record = payments.create({ reference: input.body.data.reference, amount: input.body.data.amount, order_id: found.data.0.id }) {
+                error { return 200 { duplicate: true } }
+            }
+            paid = orders.update(found.data.0.id, { status: "paid" }) else fail 404 "The order went away"
+            emit "order.paid" { order_id: paid.id, total: paid.total }
+            return 200 { received: true }
+        }
+    } else {
+        return 200 { ignored: input.body.event }
+    }
+}
+```
+
+- The hook verifies Paystack's signature before the flow runs; a forged call never reaches it.
+- `payments.reference` is `unique`, so the second delivery's `create` fails and takes the `error` branch: the flow answers `200` (so Paystack stops retrying) without paying twice.
+- The provider's answer is always `200` for events you ignore, so they aren't retried for nothing.
+
+Deploying creates the hook's signing secret and shows it **once**; give it to Paystack as the webhook secret, or set the hook's `secret` from a [secret variable](/code/variables#secret-variables).
+
+## A paged list with filters
+
+`GET /rest/v1/catalogue?page=2&category=shoes` returns twenty products a page.
+
+```pwa catalogue.pwa
+resource products {
+    fields {
+        name      string   required
+        category  string   required
+        price     integer  required  minimum=0
+        active    boolean  default=true
+    }
+    operations: {
+        get: { enabled: true, policy: "public" }
+    }
+}
+
+route GET "/catalogue" {
+    handler: "catalogue"
+    policy: "public"
+    cache_ttl: 60
+    rate_limit: { limit: 120, window: 60 }
+}
+
+flow catalogue {
+    on request
+    skip = math.calculate(operation: "multiply", values: ["{{ input.query.page | default:1 | int }}", 20], digits: 0)
+    start_at = math.calculate(operation: "subtract", values: [skip, 20], digits: 0)
+    page = products.list(where: { category: input.query.category, active: true }, sort: "name", limit: 20, offset: start_at)
+    return 200 { items: page.data, total: page.total, page: "{{ input.query.page | default:1 | int }}" }
+}
+```
+
+- `cache_ttl: 60` serves the same page from cache for a minute; the cache is cleared when `products` changes.
+- `rate_limit` caps each caller at 120 requests a minute.
+- Query values arrive as text; `| int` turns `"2"` into `2`.
+
+A `where` value that is missing (no `category` in the query) matches rows whose column is empty. To make a filter optional, branch on `input.query.category exists` and list with or without it.
+
+## Approve before it happens
+
+Staff approve refunds above a limit. Smaller ones go straight through.
+
+```pwa refunds.pwa
+role finance {
+    description: "Approves large refunds"
+    permissions: ["refunds.approve"]
+}
+
+policy can_approve { condition: permission("refunds.approve") }
+
+resource refunds {
+    fields {
+        order_id     string   required
+        amount       integer  required  minimum=1
+        status       string   required  default="requested"  enum=["requested", "approved", "rejected", "paid"]
+        reason       text
+        requested_by string
+        approved_by  string
+    }
+}
+
+route POST "/refunds" {
+    handler: "request_refund"
+    policy: "authenticated"
+    input_fields: [
+        { name: "order_id", type: "string", required: true }
+        { name: "amount", type: "integer", required: true, minimum: 1 }
+        { name: "reason", type: "string", max_length: 500 }
+    ]
+}
+
+route POST "/refunds/{id}/approve" {
+    handler: "approve_refund"
+    policy: "can_approve"
+}
+
+flow request_refund {
+    on request
+    refund = refunds.create({ order_id: input.body.order_id, amount: input.body.amount, reason: input.body.reason, requested_by: auth.user_id })
+    if refund.amount <= 50000 {
+        approved = refunds.update(refund.id, { status: "approved", approved_by: "automatic" }) else fail 404 "No such refund"
+        emit "refund.approved" { refund_id: approved.id }
+        return 201 approved
+    } else {
+        emit "refund.requested" { refund_id: refund.id }
+        return 202 refund
+    }
+}
+
+flow approve_refund {
+    on request
+    refund = refunds.get(input.params.id) else fail 404 "No such refund"
+    if refund.status == "requested" {
+        approved = refunds.update(refund.id, { status: "approved", approved_by: auth.user_id }) else fail 404 "No such refund"
+        emit "refund.approved" { refund_id: approved.id }
+        return 200 approved
+    } else {
+        fail 409 "This refund isn't waiting for approval" code "not_requested"
+    }
+}
+```
+
+The route's `policy: "can_approve"` keeps everyone without the permission out before the flow runs, so the flow only has to check the refund's state.
+
+## Cache a slow outside service
+
+Exchange rates change slowly. Ask the provider at most once every ten minutes.
+
+```pwa rates.pwa
+route GET "/rates/{currency}" {
+    handler: "rate"
+    policy: "public"
+}
+
+flow rate {
+    on request
+    cached = cache.get(key: "rate:{{ input.params.currency }}") {
+        hit {
+            return 200 cached
+        }
+        miss {
+            fresh = http.request(url: "https://open.er-api.com/v6/latest/{{ input.params.currency }}", timeout: 10) else fail 502 "The rates service is down"
+            cache.set(key: "rate:{{ input.params.currency }}", value: fresh.body, ttl: 600)
+            return 200 fresh.body
+        }
+    }
+}
+```
+
+The cache is the environment's own. `ttl` is in seconds. For a value many routes use, add `tags` to `cache.set` and clear them all with `cache.invalidate`.
+
+## A nightly digest
+
+Every morning at seven, Lagos time, each person with unread notifications gets one email.
+
+```pwa digest.pwa
+resource notifications {
+    fields {
+        user_id  string   required  indexed
+        email    email    required
+        title    string   required
+        read     boolean  default=false
+    }
+}
+
+mail_template digest {
+    subject: "You have {{ count }} new notifications"
+    html: """
+<p>Here is what you missed:</p>
+<ul>{% for n in items %}<li>{{ n.title }}</li>{% endfor %}</ul>
+"""
+}
+
+schedule morning_digest {
+    cron: "0 7 * * *"
+    timezone: "Africa/Lagos"
+    overlap: "skip"
+    target_type: "flow"
+    target: "send_digests"
+}
+
+flow send_digests {
+    timeout: 300
+    on manual
+    people = db.query(sql: "SELECT user_id, MIN(email) AS email, COUNT(*) AS n FROM notifications WHERE read = false GROUP BY user_id LIMIT 1000", params: [])
+    each people {
+        queue.flow(flow: "send_one_digest", input: { user_id: item.user_id, email: item.email })
+    }
+}
+
+flow send_one_digest {
+    on manual
+    unread = notifications.list(where: { user_id: input.user_id, read: false }, limit: 20)
+    mail.send(to: input.email, template: "digest", data: { count: unread.total, items: unread.data })
+}
+```
+
+- The `schedule` gives the time zone and `overlap: "skip"`, so a slow night never runs two digests at once. The flow starts `on manual` because the schedule starts it.
+- One background run per person (`queue.flow`) keeps each send small; a failure for one person doesn't stop the rest, and each shows in run history on its own.
+
+## React to an event, but only some of them
+
+Tell the sales channel about large orders, and nobody about small ones.
+
+```pwa alerts.pwa
+subscription large_orders {
+    description: "Orders over ₦500,000"
+    event: "order.paid"
+    condition: event.payload.total > 50000000
+    target_type: "flow"
+    target: "alert_sales"
+}
+
+flow alert_sales {
+    on manual
+    secret.get(name: "SLACK_WEBHOOK_URL")
+    http.request(method: "POST", url: "{{ vars.SLACK_WEBHOOK_URL }}", body: { text: "A big order just came in: {{ input.event.payload.order_id }}" }) else fail 502 "Slack didn't take the message"
+}
+
+secret SLACK_WEBHOOK_URL { description: "Incoming webhook for #sales" }
+```
+
+The subscription's `condition` is checked before any run starts, so small orders cost nothing. Amounts are in kobo, so ₦500,000 is `50000000`.
+
+## Move money without races
+
+Points move between two accounts. Two transfers at the same moment must never leave an account below zero.
+
+```pwa points.pwa
+resource accounts {
+    fields {
+        owner_id  string   required  unique
+        points    integer  default=0
+    }
+    owner_field: "owner_id"
+    operations: {
+        get: { enabled: true, policy: owner("owner_id") }
+    }
+}
+
+route POST "/points/send" {
+    handler: "send_points"
+    policy: "authenticated"
+    input_fields: [
+        { name: "to", type: "string", required: true, description: "The receiving account's id" }
+        { name: "points", type: "integer", required: true, minimum: 1 }
+    ]
+}
+
+flow send_points {
+    on request
+    mine = accounts.list(where: { owner_id: auth.user_id }, limit: 1)
+    if mine.data is empty {
+        fail 404 "You have no account" code "no_account"
+    } else {
+        debit = math.calculate(operation: "multiply", values: [input.body.points, -1], digits: 0)
+        after = accounts.increment(mine.data.0.id, { points: debit }) else fail 404 "Your account went away"
+        if after.points >= 0 {
+            accounts.increment(input.body.to, { points: input.body.points }) else {
+                accounts.increment(after.id, { points: input.body.points })
+                fail 404 "There's no such account to send to" code "no_recipient"
+            }
+            return 200 { points: after.points }
+        } else {
+            accounts.increment(after.id, { points: input.body.points })
+            fail 409 "You don't have that many points" code "insufficient_points"
+        }
+    }
+}
+```
+
+- **Take first, check after.** `increment` subtracts in the database, so two transfers at once each see the true result. Whichever finds the balance below zero puts its points back and fails.
+- **Undo on the way out.** If the recipient doesn't exist, the points go back before the flow fails.
+- `owner_field` and the `get` rule let people read their own account through the REST API, while only this flow can change balances.
