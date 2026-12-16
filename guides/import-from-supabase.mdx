@@ -1,0 +1,300 @@
+---
+title: "Import from Supabase"
+description: "Move a Supabase project into a Pawabase environment: tables and relations, row level security as policies, users with their passwords, MFA and social sign-ins, storage buckets and files, and the auth settings."
+icon: "arrow-right-to-bracket"
+---
+
+Pawabase reads a Supabase project and rebuilds it in one environment: tables, rules, users, files and sign-in settings. Reading the project **changes nothing**. You see the plan first, with every table, every rule as Pawabase writes it, and anything that needs your attention. Nothing is copied until you start the move.
+
+<Steps>
+  <Step title="Open Import">
+    In Studio, open **Project → Import** in the environment you're moving into and click **New import**. Pick **Supabase**.
+  </Step>
+  <Step title="Give Pawabase read access">
+    Paste the database connection string, and the project URL and keys if you want files and sign-in settings too (see [what each key is for](#what-pawabase-needs)).
+  </Step>
+  <Step title="Read the plan">
+    Click **Read project**. Look at **Tables**, **Code** and **To review**.
+  </Step>
+  <Step title="Start">
+    Choose what to bring over and click **Start import**. A backup of the environment is taken first.
+  </Step>
+</Steps>
+
+<Tip>
+Move into a fresh environment first, try your app against it, then move into the real one. Running the import again later only copies what's new, so you can do a final catch-up just before you switch over.
+</Tip>
+
+## What Pawabase needs
+
+| Field | Where to find it | Needed for |
+| --- | --- | --- |
+| **Database connection string** | Supabase dashboard → **Connect** → session pooler or direct connection. Use the `postgres` user. | Everything: tables, policies, users, rows. **Required.** |
+| **Project URL** | `https://<ref>.supabase.co` | Copying files |
+| **Service role key** | **Project settings → API keys** | Copying files (reads private buckets) |
+| **Personal access token** | **Account → Access tokens** (`sbp_…`) | Sign-in settings and OAuth provider secrets, read from the Management API |
+| **Schemas** | — | Which schemas' tables move. Default: `public` |
+
+Without the project URL and service role key, buckets and their rules still move, just not the files in them. Without the access token, sign-in settings aren't read, and **To review** says so.
+
+The keys are sealed with the environment's encryption key, used only by this move, and **erased when it completes**. A move that fails keeps them so you can start it again after fixing the cause. **Forget** erases them at any time.
+
+<Note>
+The `postgres` user is needed because users live in the `auth` schema and policies are read from `pg_policies`. Pawabase only reads: it never writes to your Supabase database.
+</Note>
+
+## What moves
+
+### Tables
+
+Every table in the chosen schemas becomes a Pawabase table with the same columns, `NOT NULL`, unique keys, indexes and relations.
+
+| Supabase | Pawabase |
+| --- | --- |
+| `text`, `varchar(n)`, `char(n)` | text, with the length kept |
+| `int2`, `int4`, `int8`, `numeric` | integer / decimal |
+| `bool` | boolean |
+| `timestamptz`, `timestamp`, `date`, `time` | datetime, date, time |
+| `uuid` | uuid |
+| `json`, `jsonb` | json |
+| arrays (`text[]`, `int4[]`, …) | lists |
+| enums | a choice of the same values |
+| `vector(n)` (pgvector) | vector with the same dimensions |
+| PostGIS geometry | json |
+| `tsvector` | dropped: Pawabase search is declared on the table instead |
+
+**IDs.** A table whose primary key is a `uuid` keeps its ids. Any other key (`bigint`, `serial`, text) gets a new Pawabase id, and **the old one is kept in `legacy_id`**. The new ids are worked out from the old ones by a fixed rule, so:
+
+- foreign keys pointing at the table are rewritten to the new ids, row by row;
+- numeric ids keep their order, so sorting by id still sorts by when rows were made;
+- running the move again gives the same ids, which is what makes a second run a sync instead of a duplicate.
+
+A table with no primary key has its rows numbered so each gets an id. **To review** points these out.
+
+**Created and updated times.** `created_at` and `updated_at` columns become Pawabase's own row timestamps, with their values kept.
+
+**Names.** Column names are kept where Pawabase allows them. A column that clashes with a name Pawabase uses itself (`id` on a table with a different key, `legacy_id`) is renamed, and **To review** lists every rename. A table whose name is taken in the environment by something else gets `_moved` on the end.
+
+**What isn't the same afterwards.** These are copied but listed in **To review**, because new rows behave differently:
+
+- a column filled from a sequence (`serial`, `identity`) keeps its values, but Pawabase doesn't count up for new rows;
+- a default worked out by Postgres (`now()` is fine; a function call isn't) is dropped;
+- a generated column's values are copied, but new rows don't compute it;
+- an index on an expression, or with a `WHERE`, has to be added by hand;
+- a foreign key to a table that isn't moving (another schema) becomes a plain value.
+
+### Row level security → policies
+
+Each table's RLS policies are read and turned into Pawabase [policies](/policies/overview), one condition for each of **list**, **get**, **create**, **update** and **delete**.
+
+| In a Supabase policy | In Pawabase |
+| --- | --- |
+| `auth.uid() = user_id` | `owner(user_id)`; on insert, the owner is filled in from the caller |
+| `(auth.jwt() ->> 'sub')::uuid = user_id` | the same as `auth.uid()` |
+| `auth.role() = 'authenticated'` / `'anon'` | signed in / signed out |
+| `auth.jwt() -> 'app_metadata' ->> 'role' = 'admin'` | `role("admin")`; the role is created and people who had it get it |
+| `auth.email() = owner_email` | the caller's email |
+| `auth.uid() = ANY (members)` | `members contains auth.user_id` |
+| `col IS NULL`, `=`, `<>`, `<`, `IN (…)`, `LIKE 'x%'` | the same comparison on the row |
+| `AND`, `OR`, `NOT` | the same |
+| `USING (true)` | anyone |
+
+**How policies combine** follows Postgres: permissive policies for the same operation are joined with **or**, restrictive ones with **and**. A policy's `TO authenticated` or `TO anon` becomes part of its condition. Table grants count too: if `anon` doesn't hold `SELECT` on the table, a signed-out caller can't read it in Pawabase either.
+
+With RLS on and no policy for an operation, that operation is refused, as it was. With RLS **off**, the rules are the table grants: usually anyone can read and write. **To review** flags every such table so you can tighten it.
+
+#### Unreadable SQL is made stricter
+
+Some SQL has no Pawabase counterpart: a call to your own function (`is_admin(auth.uid())`), a subquery (`id IN (SELECT …)`), a join to another table. Pawabase never guesses at these. **The part it can't read becomes "no"**, and the rest of the rule is kept:
+
+```sql
+-- Supabase
+auth.uid() = user_id OR is_team_admin(auth.uid(), team_id)
+```
+
+```text
+-- Pawabase: the owner still gets in; the admin branch refuses until you rewrite it
+owner(user_id)
+```
+
+So a converted rule is never looser than the original, only stricter. Every such rule is listed in **To review** with its original SQL next to it, and the count is on the overview (**Rules: n made stricter**). Rewrite them in **Policies** or in the generated code. A subquery usually becomes a [lookup](/policies/overview) on the related table, or a role.
+
+### Users and sign-in
+
+Everyone in `auth.users` moves, with:
+
+- **their password.** Supabase stores bcrypt hashes and Pawabase checks bcrypt as it is, so people sign in with the password they already have. Nobody is asked to reset;
+- **their email and phone**, and whether the email was confirmed;
+- **sign-in identities** (Google, GitHub, Apple, …), linked to the account, so "Sign in with Google" lands in the same account;
+- **two-step sign-in.** Verified TOTP authenticator factors move, sealed, and keep working with the same app;
+- **`raw_user_meta_data`** as the user's profile metadata, and **`raw_app_meta_data`** as app metadata. A `role` or `roles` in app metadata becomes Pawabase roles;
+- **banned** users stay disabled;
+- the **created** and **last sign-in** times.
+
+User ids are kept where they're free. Supabase ids are UUIDs, and every column a policy compares with `auth.uid()` is treated as holding user ids, so rows still point at the right person.
+
+If someone with the same email **already exists** in the environment, their account is updated rather than duplicated, and their rows are pointed at the existing account. The results say how many were matched this way.
+
+Someone who signed up with only a phone keeps the phone; their account gets a placeholder email address, since Pawabase accounts are addressed by email.
+
+**Not moved:** anonymous users (they have nothing to sign in with again), and refresh tokens and sessions (everyone signs in once more). Existing access tokens are not valid in Pawabase.
+
+### Storage
+
+Each bucket becomes a Pawabase bucket with the same name, public flag, size limit and allowed file types. The `storage.objects` policies for that bucket become its rules:
+
+| In a storage policy | In Pawabase |
+| --- | --- |
+| `bucket_id = 'avatars'` | applies to the `avatars` bucket |
+| `(storage.foldername(name))[1] = auth.uid()::text` | the first folder of the file path is the caller's id |
+| `name LIKE 'public/%'` | the file path starts with `public/` |
+
+Other columns of `storage.objects` (`owner`, `metadata`) have no counterpart in a bucket rule, so a condition on them is [made stricter](#unreadable-sql-is-made-stricter) and listed.
+
+Files are copied with their paths and content types. **A folder named after a user id is renamed to that person's Pawabase id**, so the common `avatars/<user id>/photo.png` pattern keeps working with the folder rule above. A file already in the bucket is left alone.
+
+### Sign-in settings
+
+With a personal access token, these come over from **Authentication → Settings**:
+
+| Supabase | Pawabase |
+| --- | --- |
+| Allow new users to sign up | Sign-ups open |
+| Confirm email | Require email verification |
+| Minimum password length, required characters | [Password policy](/auth/password-policy) |
+| Site URL, redirect URLs | Site URL, [redirect URLs](/auth/redirect-urls) |
+| JWT expiry | Access token lifetime |
+| Magic links on | Email links on |
+| Anonymous sign-ins on | [Guests](/auth/guests) on |
+| TOTP enrolment on | Two-step sign-in on |
+| Single session per user | At most one session |
+| Each OAuth provider (Google, GitHub, Azure → Microsoft, LinkedIn, …) | The same provider, with its client id |
+
+**OAuth client secrets** are stored as environment [secrets](/secrets/overview) (`GOOGLE_CLIENT_SECRET`, …) and the provider refers to them, so they never appear in code. If Supabase didn't return a secret, **To review** asks you to paste it.
+
+<Warning>
+Each OAuth provider only sends people back to addresses it knows. Add Pawabase's callback address (shown in **Users & sign-in → Social**) to the provider's allowed redirect URLs before you switch over, or social sign-in fails.
+</Warning>
+
+### Realtime
+
+Tables in the `supabase_realtime` publication get Pawabase [realtime](/realtime/overview) events.
+
+## What doesn't move
+
+These are listed in **To review** as **to do**, one line each, so nothing is lost silently:
+
+| Supabase | What to do in Pawabase |
+| --- | --- |
+| Views | A [route](/logic/routes) running a flow, or a dashboard query |
+| Database functions and RPC | A [flow](/logic/flows) behind a route |
+| Triggers | A flow [subscribed](/automation/events) to the table's events |
+| Database webhooks | A [webhook](/automation/webhooks) on the table's events |
+| Edge Functions | A flow behind a route, on an event or on a schedule |
+| Tables in other schemas | Add the schema to **Schemas** and import again |
+
+## The plan
+
+**Read project** opens the plan. Nothing in the environment has changed yet.
+
+<Tabs>
+  <Tab title="Overview">
+    How many tables, rows, users, files and rules, and how many rules were **made stricter**. If the generated code doesn't pass Pawabase's checks, it says why, and the move can't start.
+  </Tab>
+  <Tab title="Tables">
+    Each table: its Supabase name and its Pawabase name, row count, whether ids are kept or new, and which operations' rules are stricter than before. Then the buckets, and the roles the rules name.
+  </Tab>
+  <Tab title="Code">
+    The generated [Pawabase code](/code/overview), one file per part: `supabase_tables.pwa`, `supabase_access.pwa`, `supabase_storage.pwa` and `supabase_auth.pwa`. Under it, every change the deploy will make to the environment. Destructive changes are shown in red.
+  </Tab>
+  <Tab title="To review">
+    Everything that didn't move exactly. **to do** needs your hand, **check** works but differs, **note** is for your information. Rule entries show the original SQL.
+  </Tab>
+</Tabs>
+
+## Running the move
+
+Choose what to bring over:
+
+| Part | What it does |
+| --- | --- |
+| **Tables, rules and buckets** | Deploys the generated code into the environment |
+| **Users and teams** | Copies people in batches of 200 |
+| **Rows** | Copies every table's rows, table by table, in batches |
+| **Files** | Copies files into the matching buckets |
+| **Sign-in secrets** | Stores OAuth client secrets and points the providers at them |
+
+Then **Start import**. In order, Pawabase:
+
+1. takes a **backup** of the environment, so you can restore what was there before;
+2. deploys the code;
+3. copies users, then rows, then files, then secrets.
+
+Progress shows per table and per bucket. **Stop** halts the move at the next batch; what was copied stays. When it ends, **What moved** says how many of each came over and lists anything that failed, row by row.
+
+A row that's already in the environment (same id) is left as it is, never overwritten. A row that fails on its own (a value too long, a broken reference) is skipped and listed. The rest of its batch still goes in.
+
+## Running it again
+
+Open the move and click **Run it again**, or start a new import of the same project. Pawabase recognises the project and **reuses the same table names and the same code files**, replacing its earlier declarations rather than adding new ones. Then it copies:
+
+- users added since the last run (people already here are updated);
+- rows whose id isn't here yet;
+- files not yet in the bucket.
+
+So the usual switch-over is: import, test against the copy, then just before switching, run it once more to pick up what changed in between.
+
+<Note>
+A second run doesn't remove what was deleted in Supabase, and doesn't overwrite rows changed in either place. Rows are only ever added.
+</Note>
+
+## After the move
+
+1. **Go through To review.** Rewrite stricter rules, add expression indexes, and rebuild views, functions and triggers as flows.
+2. **Point your app at Pawabase.** The [JavaScript client](/quickstarts/javascript) takes the place of `supabase-js`. Tables are under `/rest/v1/<table>`, sign-in under `/auth/v1`.
+3. **Add the OAuth callback** to each provider.
+4. **Tell people nothing changes.** Passwords, authenticator apps and social sign-in all keep working. They sign in once more because old sessions don't carry over.
+
+## Over the API
+
+The same move runs over the [platform API](/database/api-explorer) with a key that can manage the environment:
+
+```bash
+# Read the project and plan the move: changes nothing
+curl -X POST "$PAWABASE_URL/platform/v1/envs/production/imports" \
+  -H "Authorization: Bearer $PAWABASE_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "source": "supabase",
+    "credentials": {
+      "database_url": "postgresql://postgres:…@db.abcd.supabase.co:5432/postgres",
+      "project_url": "https://abcd.supabase.co",
+      "service_role_key": "…",
+      "access_token": "sbp_…"
+    }
+  }'
+
+# Start it (all parts, or a list of: definitions, users, data, files, settings)
+curl -X POST "$PAWABASE_URL/platform/v1/envs/production/imports/$ID/start" \
+  -H "Authorization: Bearer $PAWABASE_KEY" -H "Content-Type: application/json" -d '{}'
+
+# Follow it
+curl "$PAWABASE_URL/platform/v1/envs/production/imports/$ID" -H "Authorization: Bearer $PAWABASE_KEY"
+```
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `POST` | `/platform/v1/envs/{env}/imports` | Read a project and plan the move |
+| `GET` | `/platform/v1/envs/{env}/imports` | Every move, newest first |
+| `GET` | `/platform/v1/envs/{env}/imports/{id}` | One move: plan, code, findings, progress, results |
+| `POST` | `/platform/v1/envs/{env}/imports/{id}/start` | Run it, or run it again |
+| `POST` | `/platform/v1/envs/{env}/imports/{id}/cancel` | Stop it at the next batch |
+| `DELETE` | `/platform/v1/envs/{env}/imports/{id}` | Forget it and erase its keys |
+
+A move's `state` is `ready` (planned), `queued`, `running`, `done`, `failed` or `cancelled`. Credentials are never returned.
+
+## Related
+
+- [Import from Appwrite](/guides/import-from-appwrite)
+- [Policies](/policies/overview)
+- [Backups and restore](/backups/restore)
+- [Import and export users](/auth/import-and-export)
