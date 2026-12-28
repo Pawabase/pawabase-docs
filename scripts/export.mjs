@@ -1,7 +1,7 @@
 // Builds the static site into dist/ for Cloudflare: `mint export` writes a zip, which is unpacked here,
 // with the local-server helpers it ships removed and a 404 page added.
 import { execFileSync } from "node:child_process";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const ZIP = "export.zip";
 const OUT = "dist";
@@ -30,4 +30,18 @@ if (!existsSync(`${OUT}/404.html`)) {
 <body><main><h1>Page not found</h1><p>That page doesn't exist. <a href="/">Go to the Pawabase docs</a>.</p></main></body></html>\n`,
   );
 }
-console.log(`Static site written to ${OUT}/`);
+// Mintlify applies docs.json redirects itself; a static host needs them as a _redirects file.
+// A source that is also a real page is left alone, so a redirect never hides it.
+const exists = (path) => existsSync(`${OUT}${path}.html`) || existsSync(`${OUT}${path}/index.html`);
+const exact = [];
+const wildcard = [];
+for (const { source, destination, permanent } of JSON.parse(readFileSync("docs.json", "utf8")).redirects ?? []) {
+  const code = permanent === false ? 307 : 308;
+  const base = source.replace(/\/:[A-Za-z]+\*$/, "");
+  if (base !== destination && !exists(base)) {
+    exact.push(`${base} ${destination} ${code}`, `${base}/ ${destination} ${code}`);
+  }
+  if (base !== source) wildcard.push(`${base}/* ${destination} ${code}`);
+}
+writeFileSync(`${OUT}/_redirects`, [...exact, ...wildcard].join("\n") + "\n");
+console.log(`Static site written to ${OUT}/ with ${exact.length + wildcard.length} redirect rules`);
