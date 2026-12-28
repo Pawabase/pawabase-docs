@@ -1,0 +1,714 @@
+---
+title: "SQL in a function"
+description: "Queries and several steps that hold together."
+---
+
+The clients from [the last lesson](/functions/data) are right for one row or one page. Two kinds of work are not a good fit for them:
+
+- **Questions about many rows.** How much did we sell this week, by product? With a client you would fetch every order and add them up yourself.
+- **Steps that depend on each other.** Take one off the stock, but only if there is one, and only then make the order.
+
+Both are what a database is best at. `ctx.sql` lets a function talk to it directly.
+
+```ts sold.ts
+export default async (req, ctx) => {
+  const [today] = await ctx.sql`
+    select count(*)::int as orders, coalesce(sum(total), 0)::float as earned
+    from orders
+    where created_at >= current_date`;
+
+  return today;
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const today = await pawabase.functions.call("sold");
+```
+
+```python Python
+today = pawabase.functions.call("sold")
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/sold" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+```json
+{ "orders": 37, "earned": 1284000 }
+```
+
+A shop with a million orders gets this answer as easily as one with ten. The rows never leave the database. Only the two numbers do.
+
+You need to know a little SQL for this page. If `select … from … where` is new to you, play in [the SQL editor](/database/sql) for a while first. Everything you write there can move into a function later.
+
+## Turn it on
+
+SQL is off until you allow it for a function.
+
+<Steps>
+  <Step title="In Studio">
+    Open the function, then **Settings**. Under **Permissions**, turn on **SQL**.
+  </Step>
+  <Step title="Look at who may call it">
+    Right above, **Who can call it** should not be wider than you mean. SQL does not follow your rules.
+  </Step>
+  <Step title="Run it">
+    On **Code**, press **Run**. The setting counts at once, with no deploy.
+  </Step>
+</Steps>
+
+Or from your machine:
+
+<Steps>
+  <Step title="Say who may call it">
+    On the **Settings** tab of `sold`, choose **Signed-in users** under **Who can call it**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `staff`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **SQL**.
+  </Step>
+</Steps>
+
+`sql` and `admin` are separate switches. A function that uses only `ctx.sql` does not need `admin`.
+
+<Warning>SQL sees every row of your tables. Rules do not apply, whoever is calling. A query about one person needs that person in its `where`.</Warning>
+
+## Put values in safely
+
+Values go into the query with `${…}`:
+
+```ts
+const orders = await ctx.sql`
+  select id, total, status
+  from orders
+  where owner_id = ${ctx.user.id} and status = ${status}
+  order by created_at desc
+  limit 20`;
+```
+
+It looks like joining text, and it is not. The word `sql` right before the backtick makes it something else: the query and the values travel apart. Postgres gets the query with numbered gaps, `owner_id = $1 and status = $2`, and the values beside it. A value can never turn into a part of the query.
+
+To see why that matters, look at the version that does join text:
+
+```ts
+// Never do this
+await ctx.sql("select * from orders where status = '" + status + "'");
+```
+
+Someone sends the status `' or '1'='1`, and the query becomes `where status = '' or '1'='1'`. That is true for every row. They now have everybody's orders.
+
+The backtick alone does not protect you. These two look nearly the same:
+
+```ts
+await ctx.sql`select * from orders where id = ${id}`;   // safe
+await ctx.sql(`select * from orders where id = ${id}`); // not safe: the brackets make it plain text
+```
+
+No brackets after `sql` when you use `${…}`.
+
+### Values you can use
+
+| In your code | In the query |
+| --- | --- |
+| A string, a number, `true` or `false` | Itself |
+| `null` or `undefined` | `null` |
+| A `Date` | Its time, in universal time |
+| A list | An array |
+| An object | JSON, for a `jsonb` field |
+
+Comparing with `null` is never true in SQL, not even `null = null`. For a value that may be missing, write:
+
+```ts
+where parent_id is not distinct from ${parentId}
+```
+
+### Number the gaps yourself
+
+If the text is not fixed, hand over the values as a list:
+
+```ts
+await ctx.sql("select * from orders where status = $1 limit $2", ["new", 20]);
+```
+
+This is the form for queries you build from parts, as shown [below](#filters-that-may-be-missing).
+
+## Read the answer
+
+You always get a list of rows, and an empty one when nothing matched. Each row is an object.
+
+```ts
+const rows = await ctx.sql`select name, price from products order by price desc limit 3`;
+// [{ name: "Leather bag", price: 45000 }, …]
+```
+
+For one row, take the first and check that it is there:
+
+```ts
+const [order] = await ctx.sql`select id, total from orders where id = ${id}`;
+if (!order) return Response.json({ error: "not_found" }, { status: 404 });
+```
+
+Name the columns you want. With `select *` a column that somebody adds next year, perhaps one with a secret in it, goes out to your callers by itself.
+
+### Types
+
+| In Postgres | In your code |
+| --- | --- |
+| `int`, `bigint`, `float`, `numeric` | A number |
+| `text`, `uuid` | A string |
+| `boolean` | `true` or `false` |
+| `jsonb` | The object |
+| `text[]` | A list |
+| `timestamptz`, `date` | A string, such as `"2026-12-28T09:00:00+00:00"` |
+
+`sum` of nothing is `null`, not zero. `coalesce(sum(total), 0)` fixes that.
+
+There is one exception to this table. A statement that begins with `with` **and changes something** is read in a simpler way, and there `uuid` and `numeric` cannot be read. The error tells you what to do: "Write id::text: a uuid cannot be read from this kind of query." Add `::text` or `::float` after the column and it works.
+
+## Totals and groups
+
+This is where SQL pays for itself. What sold best since a day?
+
+```ts best-sellers.ts
+export default async (req, ctx) => {
+  const { since } = await req.json(); // "2026-12-01"
+
+  return ctx.sql`
+    select p.name,
+           sum(o.quantity)::int as sold,
+           sum(o.total)::float as earned
+    from orders o
+    join products p on p.id = o.product_id
+    where o.created_at >= ${since}::date and o.status <> 'cancelled'
+    group by p.id, p.name
+    order by sold desc
+    limit 10`;
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const best = await pawabase.functions.call("best-sellers", { since: "2026-12-01" });
+console.table(best);
+```
+
+```python Python
+best = pawabase.functions.call("best-sellers", {"since": "2026-12-01"})
+for row in best:
+    print(row["name"], row["sold"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/best-sellers" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{ "since": "2026-12-01" }'
+```
+</CodeGroup>
+
+```json
+[
+  { "name": "Leather bag", "sold": 41, "earned": 1845000 },
+  { "name": "Belt", "sold": 33, "earned": 396000 }
+]
+```
+
+We group by `p.id` as well as the name, because two products may share a name.
+
+### Days with nothing
+
+A chart needs a point for every day, also for days with no orders. `generate_series` makes the days, and a `left join` hangs the orders on them:
+
+```ts
+const days = await ctx.sql`
+  select d::date as day, count(o.id)::int as orders
+  from generate_series(current_date - 29, current_date, interval '1 day') d
+  left join orders o on o.created_at >= d and o.created_at < d + interval '1 day'
+  group by d
+  order by d`;
+```
+
+### Whose midnight?
+
+`current_date` is a day in universal time. If your shop is in Lagos, its day starts an hour earlier. Say which clock you mean:
+
+```ts
+where (created_at at time zone 'Africa/Lagos')::date = ${day}::date
+```
+
+## Lists of values
+
+Use `any` with a list:
+
+```ts
+const products = await ctx.sql`
+  select id, name, price from products where id = any(${ids})`;
+```
+
+One gap, one list. `in (${ids})` does not work, since the whole list would count as a single value.
+
+An empty list matches nothing, which is what you would expect.
+
+## Filters that may be missing
+
+A search has filters that people may or may not use. One fixed query handles that well:
+
+```ts
+const products = await ctx.sql`
+  select id, name, price
+  from products
+  where (${q ?? null}::text is null or name ilike '%' || ${q ?? null} || '%')
+    and (${most ?? null}::int is null or price <= ${most ?? null})
+  order by name
+  limit 50`;
+```
+
+When a filter is missing its line is always true, so it drops out. The `::text` tells Postgres what kind of thing the gap is, since `null` alone does not say.
+
+With many filters, build the text from parts and keep the values apart:
+
+```ts
+const where: string[] = [];
+const values: unknown[] = [];
+const add = (condition: string, value: unknown) => {
+  values.push(value);
+  where.push(condition.replace("?", `$${values.length}`));
+};
+
+if (q) add("name ilike ?", `%${q}%`);
+if (most) add("price <= ?", most);
+if (shop) add("shop_id = ?", shop);
+
+const products = await ctx.sql(
+  `select id, name, price from products
+   ${where.length ? `where ${where.join(" and ")}` : ""}
+   order by name limit 50`,
+  values,
+);
+```
+
+Every piece of text here was written by you. Everything from outside is in `values`.
+
+### Sort by a choice
+
+A column's name cannot be a value. `order by ${sort}` sorts by a fixed text, which means not at all. Choose from a list of your own:
+
+```ts
+const orders = { name: "name asc", cheap: "price asc", new: "created_at desc" };
+const order = orders[sort] ?? orders.name;
+
+await ctx.sql(`select id, name, price from products order by ${order} limit 50`);
+```
+
+What the person sent only picks an entry. It never reaches the query.
+
+## Write
+
+Add `returning` and you get the changed rows back:
+
+```ts
+const [product] = await ctx.sql`
+  update products set price = price + ${extra}
+  where id = ${id}
+  returning id, name, price`;
+
+if (!product) return Response.json({ error: "not_found" }, { status: 404 });
+```
+
+Without `returning` the list is empty, and you cannot tell whether anything matched. So add it even if you need only the id.
+
+Changes made in SQL make the same [events](/functions/events) as any other, for tables that have events on. Live screens hear of them too.
+
+SQL is nobody in particular, so fill in `owner_id` yourself:
+
+```ts
+await ctx.sql`insert into notes (owner_id, text) values (${ctx.user.id}, ${text})`;
+```
+
+### Let the database do the sum
+
+Two people buy at the same moment, and your code looks like this:
+
+```ts
+const [p] = await ctx.sql`select stock from products where id = ${id}`;  // both read 5
+await ctx.sql`update products set stock = ${p.stock - 1} where id = ${id}`; // both write 4
+```
+
+Two bags sold, one taken off. The number was old by the time it was written. Let the database work with the number it has:
+
+```ts
+await ctx.sql`update products set stock = stock - 1 where id = ${id}`; // 5, 4, 3
+```
+
+The second update waits for the first and then starts from its result.
+
+### And let it check
+
+Now add the condition to the same statement:
+
+```ts
+const [left] = await ctx.sql`
+  update products set stock = stock - ${quantity}
+  where id = ${id} and stock >= ${quantity}
+  returning stock`;
+
+if (!left) return Response.json({ error: "out_of_stock" }, { status: 409 });
+```
+
+This is the most useful pattern on the page. **The condition is in the `where`, and the empty answer tells you it did not hold.** There is no moment between checking and doing, so two people can never both get the last one.
+
+It works for anything that may happen once: a coupon, a seat, an invitation.
+
+### Add or change
+
+`on conflict` turns "it is there already" into a change:
+
+```ts
+const [row] = await ctx.sql`
+  insert into carts (owner_id, product_id, quantity)
+  values (${ctx.user.id}, ${product_id}, ${quantity})
+  on conflict (owner_id, product_id)
+  do update set quantity = carts.quantity + excluded.quantity
+  returning quantity`;
+```
+
+It needs a unique index on those two fields. `excluded` is the row you tried to add. With `do nothing` it is skipped, and the answer is empty.
+
+### Many rows at once
+
+Send lists, and let `unnest` turn them into rows:
+
+```ts
+const names = items.map((item) => item.name);
+const prices = items.map((item) => item.price);
+
+const added = await ctx.sql`
+  insert into products (name, price)
+  select * from unnest(${names}::text[], ${prices}::int[])
+  returning id`;
+```
+
+One statement adds a thousand rows, where a loop would make a thousand trips.
+
+## Several steps, all or nothing
+
+Each `ctx.sql` stands alone. When it ends it is saved, and a later failure does not take it back. `begin` and `commit` do not help either: a call takes one statement, and the next call may be on another connection.
+
+So put steps that belong together in **one statement**. `with` gives each step a name, and later steps can use what earlier ones gave back:
+
+```ts
+const [order] = await ctx.sql`
+  with taken as (
+    update products set stock = stock - ${quantity}
+    where id = ${product_id} and stock >= ${quantity}
+    returning id, price
+  )
+  insert into orders (owner_id, product_id, quantity, total)
+  select ${ctx.user.id}, id, ${quantity}, price * ${quantity}
+  from taken
+  returning id::text, total::float`;
+
+if (!order) return Response.json({ error: "out_of_stock" }, { status: 409 });
+```
+
+Read it as a sentence. Take the stock, if there is enough. From what was taken, make an order. If nothing was taken, `taken` is empty, so no order is made and the list comes back empty.
+
+What you gain:
+
+- If any part fails, all of it is undone.
+- The price comes from the same row at the same moment.
+- Two people who want the last one: one gets it, and the other hears that it is gone.
+
+Remember the `::text` and `::float` at the end. This is the kind of statement that needs them.
+
+### Moving something
+
+The same form moves an amount from one place to another:
+
+```ts transfer.ts
+const [done] = await ctx.sql`
+  with paid as (
+    update wallets set balance = balance - ${amount}
+    where owner_id = ${ctx.user.id} and balance >= ${amount}
+    returning id
+  ), got as (
+    update wallets set balance = balance + ${amount}
+    where owner_id = ${to} and exists (select 1 from paid)
+    returning id
+  )
+  insert into transfers (from_id, to_id, amount)
+  select ${ctx.user.id}, ${to}, ${amount} from got
+  returning id::text`;
+```
+
+There is a trap in this one. If the receiver has no wallet, `got` is empty and no transfer is written, but `paid` has already taken the money, and nothing failed. Check that the receiver exists in the first step as well:
+
+```ts
+where owner_id = ${ctx.user.id} and balance >= ${amount}
+  and exists (select 1 from wallets where owner_id = ${to})
+  and ${to} <> ${ctx.user.id}
+```
+
+Now either everything happens or nothing does. When you write one of these, go through each step and ask: "if this one finds nothing, what has already been done?"
+
+### What steps can see
+
+All steps look at the tables as they were when the statement began. A step does not see another step's changes in the table, only what it hands over with `returning`. Do not change the same row in two steps.
+
+### When you do not need SQL for it
+
+If the steps are plain changes with nothing to decide, [a batch](/functions/data#several-changes-all-or-nothing) does the same without SQL.
+
+## What SQL can see
+
+Your own tables, and nothing else. The tables that hold people, files, keys and settings are closed: `select * from auth.users` fails with `permission denied`. For people, use [`ctx.admin`](/functions/data#people).
+
+It could also make or change tables. Leave that to [Studio or the API](/database/tables), where the change is written down and your rules are kept up to date.
+
+## Make it quick
+
+A query has 15 seconds. Most take a few thousandths of one. When one is slow, it is nearly always reading rows it does not need:
+
+- **Add an index** for the fields in `where` and `order by`. See [tables](/database/tables).
+- **Do not wrap the field.** `created_at >= ${day}::date` can use an index. `created_at::date = ${day}` cannot, unless the index was made for that.
+- **Add a `limit`** to every list.
+- **Keep the answer** for a minute in [the cache](/functions/cache) when many people ask the same.
+- **Ask at the same time** when two queries do not need each other:
+
+```ts
+const [totals, best] = await Promise.all([
+  ctx.sql`select count(*)::int as orders from orders`,
+  ctx.sql`select name from products order by price desc limit 5`,
+]);
+```
+
+## When a query fails
+
+`ctx.sql` throws, and the error has `message` and `status`. The message is what Postgres said. If you do not catch it, the caller gets a 500 and the message goes to your logs, which is right for a mistake in the query.
+
+A failure you expect, such as a value that is taken, is better handled in the query than in a `catch`:
+
+```ts
+const [shop] = await ctx.sql`
+  insert into shops (slug, owner_id) values (${slug}, ${ctx.user.id})
+  on conflict (slug) do nothing
+  returning id`;
+if (!shop) return Response.json({ error: "taken", message: "That name is taken." }, { status: 409 });
+```
+
+## Options
+
+| Call | Gives back |
+| --- | --- |
+| `` ctx.sql`…${value}…` `` | A list of rows |
+| `ctx.sql(text)` | The same, with no values |
+| `ctx.sql(text, values)` | The same, with `$1`, `$2` in the text |
+
+There is no option for time or rows. Ask for less with `limit`.
+
+You can also run SQL with no function, from your own server with the secret key. That is meant for scripts and reports, and it only reads unless you add `write: true`:
+
+<Steps>
+  <Step title="Run the SQL">
+    Open **Database**, then the **SQL editor**. Switch on **Allow writes**, paste this and press **Run**:
+    
+    ```sql
+    select status, count(*) from orders group by status
+    ```
+  </Step>
+</Steps>
+
+There, a row is a list of values and not an object. [SQL](/database/sql) covers it.
+
+## A full example
+
+A report for the people who run the shop. The access is `["staff"]` and SQL is on. The answer is kept for a minute, since many people open it in the morning.
+
+```ts daily-report.ts
+export default async (req, ctx) => {
+  const day =
+    new URL(req.url).searchParams.get("day") ?? new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(Date.parse(day))) {
+    return Response.json(
+      { error: "invalid_day", message: "Write a day like 2026-12-28." },
+      { status: 422 },
+    );
+  }
+
+  const kept = await ctx.cache.get(`report:${day}`);
+  if (kept) return kept;
+
+  const [[totals], best, low] = await Promise.all([
+    ctx.sql`
+      select count(*)::int as orders,
+             coalesce(sum(total), 0)::float as earned,
+             count(distinct owner_id)::int as buyers
+      from orders
+      where created_at >= ${day}::date
+        and created_at < ${day}::date + 1
+        and status <> 'cancelled'`,
+    ctx.sql`
+      select p.name, sum(o.quantity)::int as sold
+      from orders o join products p on p.id = o.product_id
+      where o.created_at >= ${day}::date
+        and o.created_at < ${day}::date + 1
+        and o.status <> 'cancelled'
+      group by p.id, p.name
+      order by sold desc
+      limit 5`,
+    ctx.sql`
+      select name, stock from products
+      where stock < 5
+      order by stock, name
+      limit 20`,
+  ]);
+
+  const report = { day, ...totals, best, low };
+  await ctx.cache.set(`report:${day}`, report, { ttl: 60 });
+  return report;
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const report = await pawabase.functions.call("daily-report", undefined, {
+  method: "GET",
+  query: { day: "2026-12-28" },
+});
+```
+
+```python Python
+report = staff.functions.call(
+    "daily-report", method="GET", params={"day": "2026-12-28"}
+)
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/daily-report?day=2026-12-28" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+```json
+{
+  "day": "2026-12-28",
+  "orders": 37,
+  "earned": 1284000,
+  "buyers": 29,
+  "best": [{ "name": "Leather bag", "sold": 12 }, { "name": "Belt", "sold": 9 }],
+  "low": [{ "name": "Wallet", "stock": 2 }]
+}
+```
+
+### Show it in Next.js
+
+```tsx app/report/page.tsx
+import { cookies } from "next/headers";
+import { pawabase } from "@/lib/pawabase";
+
+type Report = {
+  day: string;
+  orders: number;
+  earned: number;
+  best: { name: string; sold: number }[];
+};
+
+export default async function Page() {
+  const token = (await cookies()).get("access_token")?.value ?? "";
+  const report = await pawabase
+    .asUser(token)
+    .functions.call<Report>("daily-report", undefined, { method: "GET" });
+
+  return (
+    <main>
+      <h1>{report.day}</h1>
+      <p>{report.orders} orders, ₦{report.earned.toLocaleString()}</p>
+      <ol>{report.best.map((b) => <li key={b.name}>{b.name}: {b.sold}</li>)}</ol>
+    </main>
+  );
+}
+```
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Statements in one `ctx.sql` | 1 |
+| Time for one query | 15 seconds |
+| Rows from one query | 10,000 |
+| Size of what a query gives back | 8 MB |
+| Memory of the function | 64 MB |
+
+On your own server, `STATEMENT_TIMEOUT_MS` in [the settings](/host/settings) changes the time.
+
+## When something goes wrong
+
+You find these messages in the logs of the run. The caller sees `500 function_failed`.
+
+<AccordionGroup>
+  <Accordion title="sql is off for this function">
+    **Cause:** the switch is off.
+
+    **Fix:** turn on **SQL** in the function's settings. There is nothing to deploy.
+  </Accordion>
+  <Accordion title="cannot insert multiple commands into a prepared statement">
+    **Cause:** there is a `;` with a second statement after it.
+
+    **Fix:** use two calls, or one statement with `with` when they belong together.
+  </Accordion>
+  <Accordion title="permission denied for schema auth">
+    **Cause:** queries see your own tables only.
+
+  </Accordion>
+  <Accordion title="Write id::text: a uuid cannot be read from this kind of query">
+    **Cause:** the statement begins with `with` and changes something.
+
+    **Fix:** do as it says: `returning id::text`.
+  </Accordion>
+  <Accordion title="could not determine data type of parameter $1">
+    **Cause:** nothing in the query says what kind of value goes there, as in `${q} is null`.
+
+    **Fix:** say it: `${q}::text is null`.
+  </Accordion>
+  <Accordion title="The query has 2 values in it and was sent 1">
+    **Cause:** with `ctx.sql(text, values)`, the numbers in the text and the list do not match. Or `values` was not a list.
+
+    **Fix:** count the `$` numbers, and send `[one, two]`.
+  </Accordion>
+  <Accordion title="The query took too long">
+    **Cause:** it ran for more than 15 seconds.
+
+    **Fix:** add an index for the field you filter by, or ask for a shorter time.
+  </Accordion>
+  <Accordion title="The answer is larger than 10000 rows or 8 MB">
+    **Cause:** too much came back.
+
+    **Fix:** add a `limit`, or let the database do the adding up.
+  </Accordion>
+  <Accordion title="It works in the editor and gives other rows in the function">
+    **Cause:** a value is text where you expect a number, or it is `undefined` and became `null`.
+
+    **Fix:** log the values. Remember that nothing equals `null`.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Cache and counters" icon="/icons/check.svg" href="/functions/cache">
+    Ask the database once, answer many.
+  </Card>
+  <Card title="SQL in Studio" icon="/icons/sql.svg" href="/database/sql">
+    Try a query before it goes in your code.
+  </Card>
+  <Card title="Build: a checkout" icon="/icons/price.svg" href="/functions/build-checkout">
+    Stock, orders and a receipt, all together.
+  </Card>
+  <Card title="Run on a schedule" icon="/icons/schedule.svg" href="/schedules/overview">
+    Send this report every morning.
+  </Card>
+</CardGroup>

@@ -1,0 +1,221 @@
+---
+title: "Tutorial: an order in steps"
+description: "Each step starts the next."
+---
+
+A paid order must reserve stock, make an invoice, tell the warehouse and write to the buyer. If all four live in one function, a failure in the third repeats the first two. Split it into four jobs, each doing one thing and starting the next. Each has its own retries, and the order shows where it is.
+
+```text
+paid ─▶ reserve ─▶ invoice ─▶ warehouse ─▶ mail ─▶ done
+              └─ no stock ─▶ refund
+```
+
+## 1. Tables
+
+<Steps>
+  <Step title="orders">
+    **Database** → **Create table** `orders`: `sku` (**Text (short)**), `qty` (**Integer**, minimum 1), `email` (**Email**), `step` (**Choice**: `paid`, `reserved`, `invoiced`, `sent_to_warehouse`, `done`, `refunded`, default `paid`), `invoice_no` (**Text (short)**, unique).
+  </Step>
+  <Step title="stock">
+    `stock`: `sku` (**Text (short)**, unique), `left_count` (**Integer**, minimum 0). Add a few rows.
+  </Step>
+  <Step title="order_log">
+    `order_log`: `order_id` (**Relation**), `what` (**Text (short)**).
+  </Step>
+</Steps>
+
+All private.
+
+## 2. A shared shape
+
+Every step does the same four things:
+
+1. Read the order.
+2. If it is already past this step, pass on.
+3. Do its one thing and move the step forward, in one statement if possible.
+4. Queue the next step.
+
+Each function takes `{ order_id }`.
+
+## 3. Reserve
+
+```ts step-reserve.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const o = await ctx.admin.from("orders").get(order_id);
+
+  if (o.step === "paid") {
+    const [ok] = await ctx.sql`
+      with take as (
+        update stock set left_count = left_count - ${o.qty}
+        where sku = ${o.sku} and left_count >= ${o.qty}
+          and exists (select 1 from orders where id = ${order_id} and step = 'paid')
+        returning sku
+      )
+      update orders set step = 'reserved'
+      where id = ${order_id} and step = 'paid' and exists (select 1 from take)
+      returning id::text`;
+
+    if (!ok) {
+      await ctx.queue("step-refund", { order_id }, { key: `refund:${order_id}` });
+      return { out_of_stock: true };
+    }
+  }
+  await ctx.queue("step-invoice", { order_id }, { key: `invoice:${order_id}` });
+  return { reserved: true };
+};
+```
+
+The stock goes down and the step moves in one statement, so a retry cannot take it twice.
+
+## 4. Invoice
+
+Invoice numbers must have no doubles. In **SQL editor** with **Allow writes**, once: `create sequence invoice_seq;`
+
+```ts step-invoice.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  await ctx.sql`
+    update orders set invoice_no = 'INV-' || lpad(nextval('invoice_seq')::text, 6, '0'),
+                      step = 'invoiced'
+    where id = ${order_id} and step = 'reserved'`;
+  await ctx.queue("step-warehouse", { order_id }, { key: `warehouse:${order_id}`, retries: 10 });
+  return { ok: true };
+};
+```
+
+## 5. Warehouse
+
+The slow, unreliable part. Give it many retries and send the order's own id so a repeat is harmless.
+
+```ts step-warehouse.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const o = await ctx.admin.from("orders").get(order_id);
+
+  if (o.step === "invoiced") {
+    const res = await fetch(`${ctx.env.WAREHOUSE_URL}/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "idempotency-key": order_id },
+      body: JSON.stringify({ ref: o.invoice_no, sku: o.sku, qty: o.qty }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`warehouse ${res.status}`);
+    await ctx.sql`update orders set step = 'sent_to_warehouse' where id = ${order_id} and step = 'invoiced'`;
+  }
+  await ctx.queue("step-mail", { order_id }, { key: `mail:${order_id}` });
+  return { ok: true };
+};
+```
+
+## 6. Mail
+
+```ts step-mail.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const o = await ctx.admin.from("orders").get(order_id);
+  if (o.step === "done") return { skipped: true };
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ to: o.email, subject: `Your order ${o.invoice_no}`, text: "It is on its way." }),
+  });
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+  await ctx.sql`update orders set step = 'done' where id = ${order_id}`;
+  return { done: true };
+};
+```
+
+## 7. The way back
+
+Some failures mean undo, not retry.
+
+```ts step-refund.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const [o] = await ctx.sql`
+    update orders set step = 'refunded' where id = ${order_id} and step = 'paid'
+    returning email`;
+  if (!o) return { skipped: true };
+  // call your payment service with idempotency-key refund-<order_id>
+  await ctx.admin.from("order_log").create({ order_id, what: "refunded: no stock" });
+  return { refunded: true };
+};
+```
+
+## 8. Start it
+
+From your payment webhook or event:
+
+```ts
+await ctx.queue("step-reserve", { order_id }, { key: `reserve:${order_id}` });
+```
+
+Turn on **SQL** and **Full access to data** on each step, add the variables, and **Deploy** them all.
+
+## 9. Watch
+
+**Database** → `orders`, filter by `step`. Any order stuck in `invoiced` for an hour has a warehouse problem.
+
+```sql
+select step, count(*) from orders group by step;
+```
+
+A schedule every ten minutes can nudge stuck orders:
+
+```ts
+const stuck = await ctx.sql`
+  select id::text from orders where step not in ('done', 'refunded')
+    and updated_at < now() - interval '30 minutes' limit 50`;
+for (const s of stuck) await ctx.queue("step-reserve", { order_id: s.id });
+```
+
+Without a key, because earlier keys would block the add. Every step checks where the order is, so walking again is safe. Note that this loop starts at the first step, which passes through to the next.
+
+## Why not one function?
+
+| One function | Steps |
+| --- | --- |
+| A retry repeats all | A retry repeats one |
+| One timeout for all | 30 seconds each |
+| Hard to see where it stopped | The step says |
+| One setting for retries | Each its own |
+
+For two quick calls, one function is fine.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Steps | As many as you like |
+| Each | 30 seconds, its own retries |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Stock went down twice">
+    **Why:** the change and the step were separate statements.
+
+    **What to do:** use the one statement above.
+  </Accordion>
+  <Accordion title="An order is stuck">
+    **Why:** a step failed all retries.
+
+    **What to do:** fix, then **Replay** that run.
+  </Accordion>
+  <Accordion title="The warehouse got it twice">
+    **Why:** no idempotency key.
+
+    **What to do:** send one, or ask them first.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Transactions" icon="/icons/database.svg" href="/database/transactions">One statement.</Card>
+  <Card title="Run once" icon="/icons/check.svg" href="/queues/run-once">Guards.</Card>
+  <Card title="Events" icon="/icons/functions.svg" href="/functions/events">Start on a change.</Card>
+  <Card title="AI over rows" icon="/icons/agents.svg" href="/queues/build-ai">The next build.</Card>
+</CardGroup>

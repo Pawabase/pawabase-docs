@@ -29,8 +29,8 @@ npm run validate     # docs.json and page frontmatter
 | Path | What |
 | --- | --- |
 | `docs.json` | Site config: theme, brand colours, fonts, navigation (tabs → groups → pages) |
-| `style.css` | Pawabase brand layer: dark surfaces, orange signals, typography, and homepage compositions |
-| `logo/`, `favicon.svg` | Brand marks for light and dark |
+| `style.css` | Pawabase brand layer: the website's white page, ink, grey hairlines, Inter, and homepage compositions |
+| `logo/`, `favicon.svg` | The website's black and white horizontal lockup and favicon |
 | `openapi/` | Gateway-facing OpenAPI specs; the Reference tab's API pages are generated from them |
 | `images/` | Screenshots |
 | `*/**.mdx` | Pages. Pages still being written carry `tag: "Draft"` in their frontmatter |

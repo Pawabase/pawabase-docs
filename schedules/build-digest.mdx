@@ -1,0 +1,299 @@
+---
+title: "Tutorial: a morning summary"
+description: "Yesterday's numbers by email."
+---
+
+A café wants to start each day knowing what happened the day before: how many orders came in, how much money, which drink sold most. Nobody should have to open a dashboard. At seven each morning, one email arrives.
+
+You will build it from nothing. You make the tables in Studio, write two functions, store a key, schedule the job, rehearse it safely, and then let it run. At the end each person who asked for the summary gets it at their own hour.
+
+You need a mail provider set up for the project (see [sending mail](/mail/overview)). Without one, mail is recorded as suppressed and not sent, which is fine while you build.
+
+## 1. The tables
+
+<Steps>
+  <Step title="Orders">
+    **Database** → **Create table**, name `orders`. Columns: `drink` (**Text (short)**, required), `total` (**Number**, required, minimum 0). On **Access** choose **Private: secret keys and Studio only**. Create it.
+  </Step>
+  <Step title="Who gets the summary">
+    Create `digest_readers` with `email` (**Email**, required, unique), `hour` (**Integer**, required, minimum 0, maximum 23), `timezone` (**Text (short)**, required) and `last_sent` (**Date**).
+  </Step>
+  <Step title="Some rows">
+    On `orders` → **Data**, press **Add row** three or four times, with `drink` `latte`, `espresso`, `latte`. They are dated now, so tomorrow they are yesterday.
+  </Step>
+  <Step title="One reader">
+    Add yourself to `digest_readers` with your email, `hour` 7 and your zone, for example `Africa/Lagos`.
+  </Step>
+</Steps>
+
+To test today, you need rows dated yesterday. In **SQL editor**, turn on **Allow writes** and run:
+
+```sql
+insert into orders (id, drink, total, created_at)
+select gen_random_uuid()::text,
+       (array['latte','espresso','flat white','tea'])[1 + (i % 4)],
+       2 + (i % 5),
+       now() - interval '1 day' - (i || ' minutes')::interval
+from generate_series(1, 30) i;
+```
+
+Press **Run**. Thirty orders appear, all from yesterday. (If your `id` is a ULID, the database accepts any text you give it.)
+
+## 2. A key for mail
+
+The function sends mail through your project's mail service, which wants a secret key. Store it where code can read it but nobody can read it back.
+
+<Steps>
+  <Step title="Open variables">
+    **Functions** → **Variables** → **New variable**.
+  </Step>
+  <Step title="Name it">
+    Name `PAWABASE_SECRET_KEY`, value your secret key (`pb_sk_…`). Save.
+  </Step>
+  <Step title="And the address">
+    Add `PAWABASE_URL` with your project's address.
+  </Step>
+</Steps>
+
+## 3. The function that writes one summary
+
+**Functions** → **New function**, name `digest-one`, **Your apps**. It takes one email address and a zone, counts yesterday, and sends.
+
+```ts digest-one.ts
+export default async (req, ctx) => {
+  const { email, timezone = "UTC", dry = false } = (await req.json()) ?? {};
+  if (!email) throw new Error("email is missing");
+
+  const [day] = await ctx.sql`
+    with y as (
+      select date_trunc('day', now() at time zone ${timezone}) - interval '1 day' as start
+    )
+    select
+      to_char(y.start, 'FMDay DD Month') as label,
+      count(o.id)::int as orders,
+      coalesce(sum(o.total), 0)::float8 as money
+    from y
+    left join orders o
+      on o.created_at >= y.start at time zone ${timezone}
+     and o.created_at < (y.start + interval '1 day') at time zone ${timezone}
+    group by y.start`;
+
+  const top = await ctx.sql`
+    with y as (
+      select date_trunc('day', now() at time zone ${timezone}) - interval '1 day' as start
+    )
+    select o.drink, count(*)::int as sold
+    from orders o, y
+    where o.created_at >= y.start at time zone ${timezone}
+      and o.created_at < (y.start + interval '1 day') at time zone ${timezone}
+    group by o.drink
+    order by sold desc, o.drink
+    limit 3`;
+
+  const lines = [
+    `Summary for ${day.label}`,
+    "",
+    `Orders: ${day.orders}`,
+    `Money:  ${day.money.toFixed(2)}`,
+    "",
+    "Best sellers:",
+    ...(top.length ? top.map((t, i) => `${i + 1}. ${t.drink} (${t.sold})`) : ["Nothing sold."]),
+  ];
+  const text = lines.join("\n");
+
+  if (dry) return { dry: true, email, text };
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ to: email, subject: `Yesterday: ${day.orders} orders`, text }),
+  });
+  if (!res.ok) throw new Error(`mail answered ${res.status}: ${await res.text()}`);
+  return { sent: email, orders: day.orders };
+};
+```
+
+In **Settings** → **Permissions**, turn on **SQL**. Press **Deploy**.
+
+In **Code**, Try it, **Body**:
+
+```json
+{ "email": "you@example.com", "timezone": "Africa/Lagos", "dry": true }
+```
+
+Press **Run**. The answer shows the text of the mail with yesterday's numbers. Nothing is sent. Read it. Are the numbers what you see in **Database**?
+
+Now remove `"dry": true` and run once more. The mail arrives, or shows as suppressed in **Mail**.
+
+## 4. The function that picks who is due
+
+People choose their own hour. One schedule runs every few minutes and asks: whose hour is it, and have they had today's?
+
+**New function**, name `digest-due`, **Your apps**.
+
+```ts digest-due.ts
+export default async (req, ctx) => {
+  const due = await ctx.sql`
+    select id::text as id, email, timezone
+    from digest_readers
+    where extract(hour from now() at time zone timezone) >= hour
+      and (last_sent is null or last_sent < (now() at time zone timezone)::date)
+    limit 200`;
+
+  for (const r of due) {
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: r.timezone }).format(new Date());
+    await ctx.queue("digest-one", { email: r.email, timezone: r.timezone }, {
+      key: `digest:${r.id}:${today}`,
+    });
+    await ctx.sql`
+      update digest_readers set last_sent = (now() at time zone timezone)::date
+      where id = ${r.id}`;
+  }
+  return { queued: due.length };
+};
+```
+
+Turn on **SQL** here too, and **Deploy**.
+
+Three things keep it safe:
+
+- `>= hour` means a run that comes late still sends.
+- `last_sent` stops the same day being sent twice.
+- The `key` stops two queued copies of the same mail.
+
+One more thing: `queue` runs `digest-one` as its own job, with its own retries. If one mail fails, the others are not held up.
+
+Press **Run** on `digest-due`. It answers `{ "queued": 1 }` if your hour has passed today, and `0` otherwise. Run it again: `0`.
+
+## 5. The schedule
+
+<Steps>
+  <Step title="Add it">
+    On `digest-due`, **Triggers** → **New trigger** → **By the clock**.
+  </Step>
+  <Step title="Every few minutes">
+    Pick **Every few minutes** and enter `10`. No time zone is needed: each reader has their own.
+  </Step>
+  <Step title="Save">
+    The first run is in ten minutes.
+  </Step>
+  <Step title="Press Run now">
+    Open the run. The result shows how many were queued.
+  </Step>
+</Steps>
+
+Now **Functions** → **Runs** shows a `digest-due` run every ten minutes, and a `digest-one` run for each mail.
+
+## 6. Add it to your app
+
+People subscribe from your app. Do not let the app write to the table directly: your server checks the values first.
+
+<CodeGroup>
+```js server.js
+app.post("/digest/subscribe", async (req, res) => {
+  const user = await requireUser(req);
+  const hour = Number(req.body.hour);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return res.status(400).end();
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: req.body.timezone });
+  } catch {
+    return res.status(400).json({ error: "unknown time zone" });
+  }
+  await admin.from("digest_readers").create({
+    email: user.email, hour, timezone: req.body.timezone,
+  });
+  res.status(201).end();
+});
+```
+
+```python server.py
+from zoneinfo import ZoneInfo
+
+def subscribe(user, hour: int, timezone: str):
+    if not 0 <= hour <= 23:
+        raise ValueError("hour")
+    ZoneInfo(timezone)  # raises for an unknown zone
+    admin.from_("digest_readers").create({"email": user.email, "hour": hour, "timezone": timezone})
+```
+</CodeGroup>
+
+The browser finds its zone with:
+
+```js
+const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+```
+
+Unsubscribe is one delete by email, also through your server.
+
+## 7. Watch it for a week
+
+| Each morning | Look |
+| --- | --- |
+| Did the mail arrive? | Your inbox |
+| Did it run? | **Functions** → **Runs**, **Schedule** |
+| Any failure? | **Any result** → **Failed** |
+| Numbers right? | Compare with **Database** |
+
+Failed mails retry by themselves up to four times. If a provider is down for an hour, the last try may still fail; run **Replay** on it later.
+
+## Extend it
+
+**Include a week.** Add a `period` field to the reader and compute 7 days with the same query, with `interval '7 days'`.
+
+**HTML instead of text.** Create a template in **Mail** with `{{ orders }}` and `{{ money }}`, and send `template` and `data` in the body in place of `text`. See [templates](/mail/templates).
+
+**Only when something happened.** Return early when `day.orders === 0`, and no empty mail goes out.
+
+**Several shops.** Add `shop_id` to `orders` and `digest_readers`, and add `and o.shop_id = …` to both queries.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Readers for one run | 200 in this code; the rest go in the next |
+| Time for one function | 30 seconds |
+| Mail | As your plan and provider allow |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The mail is suppressed">
+    **Why:** no mail provider is set for the project.
+
+    **What to do:** set one up in **Mail**. Then run again.
+  </Accordion>
+  <Accordion title="All numbers are zero">
+    **Why:** no rows fall in yesterday in that zone.
+
+    **What to do:** add rows dated yesterday, or check the zone.
+  </Accordion>
+  <Accordion title="Mail answered 401">
+    **Why:** the variable holds the public key, or is missing.
+
+    **What to do:** replace `PAWABASE_SECRET_KEY` under **Variables** and **Deploy**.
+  </Accordion>
+  <Accordion title="It sends twice">
+    **Why:** `last_sent` was not written, or a manual run used `dry: false` as well.
+
+    **What to do:** check the reader's row.
+  </Accordion>
+  <Accordion title="permission denied or SQL is off">
+    **Why:** **SQL** is not on for one of the functions.
+
+    **What to do:** turn it on and **Deploy**.
+  </Accordion>
+  <Accordion title="Nobody is due">
+    **Why:** their hour has not come in their zone, or they were already sent today.
+
+    **What to do:** set `last_sent` to empty in **Data** and run again.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Reminders" icon="/icons/schedule.svg" href="/schedules/build-reminders">Before something is due.</Card>
+  <Card title="Safe to run twice" icon="/icons/check.svg" href="/schedules/run-once">Keys and markers.</Card>
+  <Card title="Send mail" icon="/icons/mail.svg" href="/mail/overview">Providers and templates.</Card>
+  <Card title="Time zones" icon="/icons/schedule.svg" href="/schedules/time-zones">The hour that moves.</Card>
+</CardGroup>

@@ -1,0 +1,245 @@
+---
+title: "Payments with Paystack"
+description: "Take a payment and believe only what is signed."
+---
+
+This guide adds payment to [the shop](/guides/shop). The same steps fit anything people pay for, and with small changes they fit Stripe.
+
+The page someone lands on after paying proves nothing: anyone can open it. What counts is the message Paystack sends to your project, signed so that nobody else can write it.
+
+## How it goes
+
+<Steps>
+  <Step title="Your app asks to pay">It calls `start_payment` with the id of the order.</Step>
+  <Step title="Your project asks Paystack">The function sends the amount from your own table and gets back an address.</Step>
+  <Step title="The person pays">On Paystack's page. Card numbers never touch your app.</Step>
+  <Step title="Paystack tells your project">Pawabase checks the signature, then runs `payment_arrived`, which marks the order as paid.</Step>
+</Steps>
+
+## 1. Prepare the table
+
+Add a field for the payment and one for when it was paid. Apps can see both and set neither.
+
+<Steps>
+  <Step title="Add the column">
+    Open **Database**, pick `orders`, go to **Columns** and press **Add column**: `None` (**Text (long)**). Press **Save columns**.
+  </Step>
+  <Step title="Mark fields read only">
+    On **Columns**, open `total`, `created_at`, `payment_reference`, `paid_at` and switch on **Read only**. Press **Save columns**.
+  </Step>
+</Steps>
+
+```bash
+for field in '{ "name": "payment_reference", "type": "text", "unique": true }' '{ "name": "paid_at", "type": "timestamptz" }'; do
+done
+```
+
+## 2. Keep the key where only functions see it
+
+Use your **test** key while you build. You find it in your Paystack dashboard, under Settings, API Keys and Webhooks. In Studio, open **Functions**, then **Variables**, and add `PAYSTACK_SECRET_KEY` there yourself.
+
+Once it is saved, nobody can read it back, you included. Functions get it as `ctx.env.PAYSTACK_SECRET_KEY`.
+
+<Warning>Never put a Paystack secret key in your app, in a table or in a repository.</Warning>
+
+## 3. Start a payment
+
+```ts start_payment
+export default async (req: Request, ctx: any) => {
+  const { order_id } = await req.json();
+
+  // Asked as the person who called, so their rules apply: someone else's order is not found.
+  const order = await ctx.pawabase.from("orders").maybeGet(order_id);
+  if (!order) return Response.json({ error: "not_found", message: "There is no such order." }, { status: 404 });
+  if (order.paid_at) return Response.json({ error: "already_paid", message: "This order is paid." }, { status: 409 });
+
+  const reference = `${order.id}-${Date.now()}`;
+  const reply = await fetch("https://api.paystack.co/transaction/initialize", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ctx.env.PAYSTACK_SECRET_KEY}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      email: ctx.user.email,
+      amount: order.total, // already in kobo
+      currency: "NGN",
+      reference,
+      callback_url: `https://shop.example.com/orders/${order.id}`,
+      metadata: { order_id: order.id },
+    }),
+  });
+
+  const said = await reply.json();
+  if (!said.status) {
+    console.error("Paystack said no", said.message);
+    return Response.json({ error: "payment_unavailable", message: "Try again in a moment." }, { status: 502 });
+  }
+
+  await ctx.admin.from("orders").update(order.id, { payment_reference: reference });
+  return { url: said.data.authorization_url };
+};
+```
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Who may call it | People who are signed in | The order has to be theirs |
+| Admin | On | It writes a field that apps may not set |
+
+The amount comes from the table. Nothing the browser sends decides what someone pays.
+
+In the app:
+
+```js
+const { url } = await pawabase.http.request({
+  method: "POST",
+  path: "/functions/v1/start_payment",
+  body: { order_id: order.id },
+});
+location.href = url;
+```
+
+## 4. Hear from Paystack
+
+```ts payment_arrived
+export default async (req: Request, ctx: any) => {
+  const { event, data } = await req.json();
+  if (event !== "charge.success") return { skipped: event };
+
+  const order = await ctx.admin.from("orders").maybeGet(data.metadata.order_id);
+  if (!order) return { skipped: "no such order" };
+  if (order.paid_at) return { skipped: "already paid" };
+
+  if (data.currency !== "NGN" || data.amount < order.total) {
+    console.error("Paid the wrong amount", { order: order.id, paid: data.amount, total: order.total });
+    return { skipped: "wrong amount" };
+  }
+
+  await ctx.admin.from("orders").update(order.id, {
+    status: "paid",
+    paid_at: data.paid_at ?? new Date().toISOString(),
+    payment_reference: data.reference,
+  });
+  return { paid: order.id };
+};
+```
+
+Turn **Admin** on for this one, too. Give it a role nobody has, such as `["webhooks"]`, as its access. Pawabase can run it for a webhook whatever its access is, and nobody else can call it.
+
+Three lines in it do important work:
+
+- **`order.paid_at`** makes a second message harmless.
+- **The amount** is compared, so a payment of ₦1 does not buy a bag.
+- **`return` for things you do not know** tells Pawabase that all is well. If you threw an error instead, the message would be tried again for hours.
+
+## 5. Connect the two
+
+<Steps>
+  <Step title="Add the webhook">
+    Open **Webhooks**, **Incoming**, and press **New webhook**. Name it `paystack`. Choose `paystack` under **From**, paste the sender's secret into **Secret**, choose `payment_arrived` under **Function to run**. Press **Create**.
+  </Step>
+</Steps>
+
+Or in Studio, under **Webhooks**. The secret is the same Paystack key: Paystack signs with it.
+
+Then give Paystack your address, in the same settings page as the keys:
+
+```text
+https://api.example.com/webhooks/v1/paystack
+```
+
+A message with a wrong signature gets `401` and never reaches your function. The same message twice runs your function once.
+
+<Note>Paystack has to be able to reach your project. While it only runs on your own computer, use a tunnel, or try with a project on [Pawabase Cloud](/cloud/overview).</Note>
+
+## 6. Show it without a reload
+
+People come back to your page a moment before or after the message arrives. Let the page wait for it:
+
+```js
+const live = pawabase.realtime.live("orders", { filter: { id: `eq.${orderId}` } }, ({ data }) => {
+  const [order] = data;
+  if (order?.paid_at) showThanks(order);
+  else showWaiting();
+});
+```
+
+## 7. Send a receipt
+
+Make a function that waits for the change, not a longer `payment_arrived`. If the mail fails, the payment is still recorded.
+
+First write a [template](/mail/templates) called `receipt`. Then make a secret key called “Mail from functions” under API keys, and save it as the variable `MAIL_KEY`. Functions cannot send mail through `ctx.admin`, so this one uses the project's address:
+
+```ts send_receipt
+export default async (req: Request, ctx: any) => {
+  const { record, previous } = ctx.event.data;
+  if (!record.paid_at || previous?.paid_at) return { skipped: true };
+
+  const person = await ctx.admin.http.request({ path: `/auth/v1/manage/users/${record.owner_id}` });
+
+  const reply = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.MAIL_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: person.email,
+      template: "receipt",
+      data: { name: person.name ?? "there", order: record.id, total: record.total / 100 },
+    }),
+  });
+  if (!reply.ok) throw new Error(`Mail answered ${reply.status}`); // tried again later
+  return { sent: true };
+};
+```
+
+Add a trigger for the event `orders.updated`, and turn **Admin** on. `previous` is the row before the change, so the receipt goes out only when `paid_at` was empty and now is not.
+
+## 8. Try it
+
+Pay with one of [Paystack's test cards](https://paystack.com/docs/payments/test-payments/). Then look at each step:
+
+| Look at | You should see |
+| --- | --- |
+| **Webhooks**, received | One message, `charge.success` |
+| **Functions**, runs | `payment_arrived`, done, with `paid` in its answer |
+| The order | `status` is `paid`, `paid_at` is filled in |
+| **Mail**, sent | The receipt |
+
+Run the received message again from Studio. The order stays as it is and no second receipt goes out.
+
+## Before real money
+
+- Replace the variable and the webhook's secret with your live key, in Studio, yourself.
+- Give Paystack the live address, in the live part of its settings.
+- Make one small real payment and give it back.
+- Decide who hears about `Paid the wrong amount`. Look for it in the logs of the runs.
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Received says refused: its signature does not fit the secret">
+    The webhook has another key than Paystack signs with. Test messages are signed with the test key and live ones with the live key.
+  </Accordion>
+  <Accordion title="Nothing is received at all">
+    Paystack cannot reach the address, or it was given in the other mode, test or live. Look in Paystack's dashboard for what it got as an answer.
+  </Accordion>
+  <Accordion title="The message is there and the run failed">
+    Open the run. It has the error and what `console.error` wrote. Fix the function, then replay the message.
+  </Accordion>
+  <Accordion title="start_payment answers payment_unavailable">
+    The run's log has Paystack's own words. The usual ones are a wrong key and an amount below the smallest it takes.
+  </Accordion>
+  <Accordion title="The person has no email">
+    Guests have none, and Paystack needs one. Ask for it and send it along, or ask them to [make an account](/auth/guests#when-they-stay) first.
+  </Accordion>
+</AccordionGroup>
+
+## With Stripe
+
+Use `kind: "stripe"` and the signing secret Stripe shows for the endpoint. Start the payment with a Checkout Session, keep `order_id` in its `metadata`, and listen for `checkout.session.completed`. The rest stays the same.
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Receive webhooks" icon="/icons/webhooks.svg" href="/webhooks/receive">Every kind of sender, and your own.</Card>
+  <Card title="Work after the answer" icon="/icons/queue.svg" href="/queues/overview">Retries, delays and doing things once.</Card>
+</CardGroup>

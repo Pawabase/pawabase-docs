@@ -1,0 +1,216 @@
+---
+title: "Tutorial: short links"
+description: "Make, open and count."
+---
+
+Turn a long address into `yourapp.com/s/k7Qp2a`, send people to the real page, and count how often it was opened. It is a small thing that shows a whole loop: create, redirect, record, report.
+
+## The design
+
+```text
+make  (signed in)  ─▶ links table
+open  (anyone)     ─▶ find code ─▶ 302 to the address ─▶ queue a count
+count (job)        ─▶ clicks table
+```
+
+The redirect must be fast, so counting happens afterwards.
+
+## 1. Tables
+
+<Steps>
+  <Step title="links">
+    **Database** → **Create table** `links`: `code` (**Text (short)**, required, unique), `url` (**URL**, required), `owner_id` (**Text (short)**, required), `clicks` (**Integer**, default 0), `off` (**Yes / no**, default false). **Owner field** `owner_id`. Access: **Each user sees and changes their own records**.
+  </Step>
+  <Step title="clicks">
+    `clicks`: `code` (**Text (short)**), `day` (**Date**), `n` (**Integer**, default 0). Add a **Unique** index on `code`, `day`.
+  </Step>
+</Steps>
+
+## 2. Make a link
+
+`make-link`, **Signed-in users**, **SQL** on.
+
+```ts make-link.ts
+const LETTERS = "abcdefghijkmnpqrstuvwxyz23456789";   // no l, o, 0, 1
+
+function code(size = 6) {
+  const bytes = crypto.getRandomValues(new Uint8Array(size));
+  return [...bytes].map((b) => LETTERS[b % LETTERS.length]).join("");
+}
+
+export default async (req, ctx) => {
+  const { url, custom } = await req.json();
+  let target;
+  try { target = new URL(url); } catch { return Response.json({ error: "bad address" }, { status: 422 }); }
+  if (!["http:", "https:"].includes(target.protocol)) {
+    return Response.json({ error: "only http and https" }, { status: 422 });
+  }
+  if (custom && !/^[a-z0-9-]{3,30}$/.test(custom)) {
+    return Response.json({ error: "use a to z, 0 to 9 and -" }, { status: 422 });
+  }
+
+  for (let tries = 0; tries < 5; tries++) {
+    const [row] = await ctx.sql`
+      insert into links (id, code, url, owner_id)
+      values (gen_random_uuid()::text, ${custom ?? code()}, ${target.href}, ${ctx.user.id})
+      on conflict (code) do nothing
+      returning code`;
+    if (row) return { code: row.code };
+    if (custom) return Response.json({ error: "taken" }, { status: 409 });
+  }
+  throw new Error("could not find a free code");
+};
+```
+
+The unique column, not a check before, decides who gets a code. Two people asking at once cannot both win.
+
+## 3. Open a link
+
+`s`, **Anyone**. The person opens `/functions/v1/s/k7Qp2a`, but a browser sends no `apikey`. So your own site serves the short address and asks the function on the server, or you put a tiny route in front. The simplest is your web server:
+
+```js server.js
+app.get("/s/:code", async (req, res) => {
+  const out = await pawabase.functions.call("open-link", { code: req.params.code });
+  if (!out.url) return res.status(404).send("This link is not here.");
+  res.redirect(302, out.url);
+});
+```
+
+```ts open-link.ts
+export default async (req, ctx) => {
+  const { code } = await req.json();
+  if (typeof code !== "string" || code.length > 40) return { url: null };
+
+  let url = await ctx.cache.get(`link:${code}`);
+  if (url === undefined || url === null) {
+    const [row] = await ctx.sql`select url from links where code = ${code} and not off`;
+    url = row?.url ?? "";
+    await ctx.cache.set(`link:${code}`, url, { ttl: 60 });
+  }
+  if (!url) return { url: null };
+
+  await ctx.queue("count-click", { code }, { retries: 2 });
+  return { url };
+};
+```
+
+The cache makes a popular link cheap. When the owner turns a link off, it lasts at most a minute more. Remove it at once if that matters.
+
+## 4. Count
+
+`count-click`, **SQL** on.
+
+```ts count-click.ts
+export default async (req, ctx) => {
+  const { code } = await req.json();
+  await ctx.sql`
+    insert into clicks (id, code, day, n)
+    values (gen_random_uuid()::text, ${code}, current_date, 1)
+    on conflict (code, day) do update set n = clicks.n + 1`;
+  await ctx.sql`update links set clicks = clicks + 1 where code = ${code}`;
+  return { ok: true };
+};
+```
+
+A retry would count twice. Counts of clicks are estimates anyway; if they matter, claim each click with a random id.
+
+A very busy link would queue thousands of jobs. Then count in the cache and write every minute:
+
+```ts
+const k = `count:${code}`;
+await ctx.cache.set(k, ((await ctx.cache.get(k)) ?? 0) + 1, { ttl: 3600 });
+```
+
+## 5. The list and the chart
+
+<CodeGroup>
+```js JavaScript
+const mine = await pawabase.from("links").order("created_at", "desc").execute();
+
+async function lastDays(code) {
+  const { data } = await pawabase.from("clicks").eq("code", code).order("day", "desc").perPage(30).execute();
+  return data.reverse();
+}
+```
+
+```python Python
+for link in pawabase.from_("links").order("created_at", "desc").execute():
+    print(link["code"], link["clicks"])
+```
+</CodeGroup>
+
+`clicks` needs its own rule: let the owner see rows whose code is theirs, or fetch the numbers through a function that checks ownership.
+
+```ts
+const [own] = await ctx.sql`select 1 from links where code = ${code} and owner_id = ${ctx.user.id}`;
+if (!own) return new Response("not found", { status: 404 });
+```
+
+## 6. Keep it clean
+
+Short links attract bad addresses. Refuse addresses of your own app, a list of known bad hosts, and set a limit per person per day:
+
+```ts
+const [{ n }] = await ctx.sql`select count(*)::int as n from links
+  where owner_id = ${ctx.user.id} and created_at > current_date`;
+if (n >= 100) return new Response("enough for today", { status: 429 });
+```
+
+## Test it
+
+<Steps>
+  <Step title="Make one">
+    **Run** `make-link` as a test user.
+  </Step>
+  <Step title="Open it">
+    Through your route. Check the redirect.
+  </Step>
+  <Step title="Count">
+    Open three times, then read `clicks`.
+  </Step>
+  <Step title="Switch off">
+    Set `off`, wait a minute, open: 404.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Codes with 6 letters | About 1 billion |
+| Cache | 60 seconds here |
+| Queued clicks | 10,000 waiting at most |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="A link goes nowhere">
+    **Why:** an old cached empty value.
+
+    **What to do:** wait a minute.
+  </Accordion>
+  <Accordion title="Counts are low">
+    **Why:** clicks still waiting, or a job failed.
+
+    **What to do:** look in **Runs**.
+  </Accordion>
+  <Accordion title="429 from queue">
+    **Why:** too many clicks at once.
+
+    **What to do:** count in the cache.
+  </Accordion>
+  <Accordion title="Bad sites">
+    **Why:** nobody checks.
+
+    **What to do:** list and block.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Invite a friend" icon="/icons/teams.svg" href="/functions/build-invites">Codes and rewards.</Card>
+  <Card title="Cache" icon="/icons/functions.svg" href="/functions/cache">Keep values.</Card>
+  <Card title="Count safely" icon="/icons/database.svg" href="/database/stock-and-counts">Atomic updates.</Card>
+  <Card title="Queues" icon="/icons/queue.svg" href="/queues/overview">Count later.</Card>
+</CardGroup>

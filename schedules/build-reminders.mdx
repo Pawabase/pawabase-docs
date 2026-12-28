@@ -1,0 +1,251 @@
+---
+title: "Tutorial: reminders"
+description: "Tell people before it is due."
+---
+
+A clinic wants each patient to hear about tomorrow's appointment. A person who forgets costs the clinic an empty hour. A message the day before, and a second one two hours before, keeps most of them.
+
+You will build the two reminders: tables in Studio, one function that finds what is due, one that sends, and a schedule that checks every five minutes. The design handles the hard cases: a booking moved, a booking cancelled, a server that was down, and a run that happens twice.
+
+## The idea
+
+Do not make a schedule per appointment. Make one schedule that asks, every few minutes, "which appointments need a message now?" The table holds the truth, so moving or cancelling needs no change to any schedule.
+
+```text
+every 5 minutes
+   └─ find appointments starting within 24 hours, not yet told
+   └─ find appointments starting within 2 hours, not yet told
+   └─ queue one message for each, then mark it
+```
+
+## 1. The table
+
+<Steps>
+  <Step title="Create it">
+    **Database** → **Create table**, name `appointments`.
+  </Step>
+  <Step title="Columns">
+    `name` (**Text (short)**, required), `email` (**Email**, required), `starts_at` (**Date & time**, required), `status` (**Choice**: `booked`, `cancelled`, default `booked`), `told_day` (**Date & time**), `told_soon` (**Date & time**).
+  </Step>
+  <Step title="Access">
+    **Private: secret keys and Studio only**. Your server, not the browser, adds bookings.
+  </Step>
+  <Step title="An index">
+    **Indexes** → **Add an index** on `starts_at`, with **Only index rows where…** `status` equals `booked`. Press **Save to the definition**, then **Apply**.
+  </Step>
+</Steps>
+
+`told_day` and `told_soon` are the memory of the job. Empty means "not yet told".
+
+Add three test rows from the **SQL editor** with **Allow writes**:
+
+```sql
+insert into appointments (id, name, email, starts_at, status) values
+  (gen_random_uuid()::text, 'Ade',  'you@example.com', now() + interval '23 hours', 'booked'),
+  (gen_random_uuid()::text, 'Bola', 'you@example.com', now() + interval '90 minutes', 'booked'),
+  (gen_random_uuid()::text, 'Chi',  'you@example.com', now() + interval '3 days', 'booked');
+```
+
+## 2. The sender
+
+**Functions** → **New function** `send-reminder`. It gets one appointment id and a kind.
+
+```ts send-reminder.ts
+export default async (req, ctx) => {
+  const { id, kind } = (await req.json()) ?? {};
+
+  const [a] = await ctx.sql`
+    select name, email, status, starts_at from appointments where id = ${id}`;
+  if (!a) return { skipped: "gone" };
+  if (a.status !== "booked") return { skipped: a.status };
+  if (new Date(a.starts_at) < new Date()) return { skipped: "already started" };
+
+  const when = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Lagos", weekday: "long", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(a.starts_at));
+
+  const text = kind === "soon"
+    ? `Hello ${a.name}, we see you today at ${when}. Reply if you cannot come.`
+    : `Hello ${a.name}, a reminder: your appointment is ${when}.`;
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ to: a.email, subject: "Your appointment", text }),
+  });
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+  return { sent: a.email, kind };
+};
+```
+
+It reads the appointment again. If it was cancelled a moment after it was queued, nothing is sent.
+
+Turn on **SQL**, add the two variables as in [a morning summary](/schedules/build-digest#2-a-key-for-mail), and **Deploy**.
+
+## 3. The finder
+
+**New function** `find-reminders`.
+
+```ts find-reminders.ts
+export default async (req, ctx) => {
+  const day = await ctx.sql`
+    update appointments set told_day = now()
+    where id in (
+      select id from appointments
+      where status = 'booked' and told_day is null
+        and starts_at > now() + interval '2 hours'
+        and starts_at <= now() + interval '24 hours'
+      order by starts_at
+      limit 200
+      for update skip locked)
+    returning id::text`;
+
+  const soon = await ctx.sql`
+    update appointments set told_soon = now()
+    where id in (
+      select id from appointments
+      where status = 'booked' and told_soon is null
+        and starts_at > now() and starts_at <= now() + interval '2 hours'
+      order by starts_at
+      limit 200
+      for update skip locked)
+    returning id::text`;
+
+  for (const a of day) await ctx.queue("send-reminder", { id: a.id, kind: "day" }, { key: `day:${a.id}` });
+  for (const a of soon) await ctx.queue("send-reminder", { id: a.id, kind: "soon" }, { key: `soon:${a.id}` });
+
+  return { day: day.length, soon: soon.length };
+};
+```
+
+The mark is written first, in the same statement that picks the rows. Two runs at once cannot pick the same appointment, because `for update skip locked` gives each its own.
+
+The limits of each window are on purpose. A booking made only one hour ahead gets the "soon" message and no "day" message.
+
+Turn on **SQL**, **Deploy**, and press **Run**. You should see `{ "day": 1, "soon": 1 }`. Run again: zeros. Chi's appointment is three days away, so it is left alone.
+
+## 4. The schedule
+
+On `find-reminders`: **Triggers** → **New trigger** → **By the clock**, **Every few minutes**, `5`.
+
+A reminder can now be up to five minutes late. That is fine for this. If it must be to the minute, use a smaller gap.
+
+## 5. Booking changes
+
+The times change, and the job must follow.
+
+| What happens | What you do | Result |
+| --- | --- | --- |
+| Booked | Insert the row | Both messages will come |
+| Moved | Change `starts_at` and empty `told_day` and `told_soon` | New messages for the new time |
+| Cancelled | Set `status` to `cancelled` | No message |
+
+Your server clears the marks when it moves a booking:
+
+<CodeGroup>
+```js JavaScript
+await admin.from("appointments").update(id, {
+  starts_at: newTime,
+  told_day: null,
+  told_soon: null,
+});
+```
+
+```python Python
+admin.from_("appointments").update(id, starts_at=new_time, told_day=None, told_soon=None)
+```
+</CodeGroup>
+
+To make sure nobody forgets, do it in the database. In the **SQL editor**, with **Allow writes**:
+
+```sql
+create or replace function clear_reminders() returns trigger language plpgsql as $$
+begin
+  if new.starts_at is distinct from old.starts_at then
+    new.told_day := null;
+    new.told_soon := null;
+  end if;
+  return new;
+end $$;
+
+create trigger appointments_clear_reminders
+  before update on appointments
+  for each row execute function clear_reminders();
+```
+
+Keep this statement in a migration so another project gets it too.
+
+## 6. Let people answer
+
+"Reply if you cannot come" is nice, but a link is easier. Add a `token` column (**Text (short)**) filled with a random value when the booking is made, and put a link in the mail:
+
+```ts
+const link = `https://clinic.example.com/cancel?t=${a.token}`;
+```
+
+Your server takes the token, finds the booking and sets it to `cancelled`. The token must be long and random, and works for one booking only.
+
+```js
+import { randomBytes } from "node:crypto";
+const token = randomBytes(24).toString("base64url");
+```
+
+## Watch it
+
+| Question | Where |
+| --- | --- |
+| Who was told? | **Database** → `appointments`, columns `told_day` and `told_soon` |
+| Did the mail go? | **Functions** → **Runs** for `send-reminder` |
+| Any failures? | **Failed** filter |
+| How many today? | The result of each `find-reminders` run |
+
+## If the server was down
+
+When the clock comes back, the next run looks at "starts within 24 hours and not told". Appointments that still lie ahead are told. Those already started are left alone, which is right: no one wants a reminder for this morning at lunch time.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Per run | 200 of each kind; the rest next time |
+| Delay | Up to the gap of the schedule |
+| Retries of a failed mail | 4 |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="A cancelled booking got a mail">
+    **Why:** it was already in the mail queue and `send-reminder` did not check.
+
+    **What to do:** keep the `status` check in the sender.
+  </Accordion>
+  <Accordion title="Nothing is found">
+    **Why:** the times are outside the windows, or already marked.
+
+    **What to do:** look at `told_day` and `told_soon` in **Data**.
+  </Accordion>
+  <Accordion title="The time in the mail is wrong">
+    **Why:** the zone in `Intl.DateTimeFormat`.
+
+    **What to do:** use the clinic's zone, or keep a zone on each row.
+  </Accordion>
+  <Accordion title="Moved booking, no new mail">
+    **Why:** the marks were not cleared.
+
+    **What to do:** empty both, or add the database trigger.
+  </Accordion>
+  <Accordion title="A mail failed four times">
+    **Why:** the provider was down or the address is wrong.
+
+    **What to do:** fix, then **Replay** the failed run. The mark is already set, so replay is the way.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="End trials and offers" icon="/icons/schedule.svg" href="/schedules/build-expiry">Change rows on time.</Card>
+  <Card title="Safe to run twice" icon="/icons/check.svg" href="/schedules/run-once">Why marking first works.</Card>
+  <Card title="Templates" icon="/icons/mail.svg" href="/mail/templates">A nicer mail.</Card>
+  <Card title="A booking system" icon="/icons/database.svg" href="/guides/booking">The whole app.</Card>
+</CardGroup>

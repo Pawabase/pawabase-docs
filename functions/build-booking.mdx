@@ -1,0 +1,244 @@
+---
+title: "Tutorial: a booking"
+description: "No two people in one place."
+---
+
+Two people press **Book** on the last seat at the same moment. One must win. This is the one thing a booking system must get right, and it is not done by checking first and writing after. It is done by the database.
+
+You will build a booking for a studio with rooms, by the hour, with no overlaps, a hold while paying, and a cancel.
+
+## The design
+
+```text
+book ─▶ insert (database refuses overlaps) ─▶ hold 15 minutes ─▶ pay ─▶ confirmed
+                                         └─ no pay ─▶ released by a schedule
+```
+
+## 1. Tables
+
+<Steps>
+  <Step title="rooms">
+    **Database** → **Create table** `rooms`: `name` (**Text (short)**), `price` (**Number**).
+  </Step>
+  <Step title="bookings">
+    `bookings`: `room_id` (**Relation** to `rooms`), `user_id` (**Text (short)**), `starts_at` (**Date & time**, required), `ends_at` (**Date & time**, required), `state` (**Choice**: `held`, `confirmed`, `cancelled`, default `held`), `held_until` (**Date & time**).
+  </Step>
+  <Step title="Access">
+    **bookings**: **Private: secret keys and Studio only**. Functions write. Add a room or two.
+  </Step>
+</Steps>
+
+## 2. The guard that matters
+
+In **SQL editor** with **Allow writes**:
+
+```sql
+create extension if not exists btree_gist;
+
+alter table bookings add constraint bookings_no_overlap
+  exclude using gist (
+    room_id with =,
+    tstzrange(starts_at, ends_at) with &&
+  ) where (state <> 'cancelled');
+
+alter table bookings add constraint bookings_in_order check (ends_at > starts_at);
+```
+
+This says: no two bookings of one room may share time, unless one is cancelled. The database holds to it however many calls arrive at once. `btree_gist` may need to be enabled on a hosted server; keep the statement in a migration.
+
+## 3. Book
+
+`book`, **Signed-in users**, **SQL** on.
+
+```ts book.ts
+export default async (req, ctx) => {
+  const { room_id, starts_at, hours } = await req.json();
+  const start = new Date(starts_at);
+  if (Number.isNaN(start.getTime()) || start < new Date()) {
+    return Response.json({ error: "Pick a time in the future." }, { status: 422 });
+  }
+  if (!Number.isInteger(hours) || hours < 1 || hours > 4) {
+    return Response.json({ error: "1 to 4 hours." }, { status: 422 });
+  }
+  const end = new Date(start.getTime() + hours * 3_600_000);
+
+  // free holds that ran out
+  await ctx.sql`
+    update bookings set state = 'cancelled'
+    where state = 'held' and held_until < now() and room_id = ${room_id}`;
+
+  try {
+    const [row] = await ctx.sql`
+      insert into bookings (id, room_id, user_id, starts_at, ends_at, state, held_until)
+      values (gen_random_uuid()::text, ${room_id}, ${ctx.user.id},
+              ${start.toISOString()}::timestamptz, ${end.toISOString()}::timestamptz,
+              'held', now() + interval '15 minutes')
+      returning id::text, held_until::text`;
+    return Response.json(row, { status: 201 });
+  } catch (error) {
+    if (String(error.message).includes("bookings_no_overlap")) {
+      return Response.json({ error: "That time is taken." }, { status: 409 });
+    }
+    throw error;
+  }
+};
+```
+
+No "is it free?" query comes before the insert. Such a check is out of date the moment it ends. The insert itself is the question.
+
+## 4. Confirm
+
+Called by your payment webhook.
+
+```ts confirm-booking.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const [row] = await ctx.sql`
+    update bookings set state = 'confirmed', held_until = null
+    where id = ${id} and state = 'held' and held_until > now()
+    returning id::text, user_id`;
+  if (!row) return Response.json({ error: "hold ran out" }, { status: 409 });
+  await ctx.queue("send-booking-mail", { id }, { key: `booked:${id}` });
+  return { confirmed: true };
+};
+```
+
+A payment that arrives after the hold ran out gets 409: refund it, or try to book again if the time is still free.
+
+## 5. Cancel
+
+```ts cancel-booking.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const [row] = await ctx.sql`
+    update bookings set state = 'cancelled'
+    where id = ${id} and user_id = ${ctx.user.id}
+      and state <> 'cancelled' and starts_at > now() + interval '2 hours'
+    returning id::text`;
+  if (!row) return Response.json({ error: "cannot cancel this" }, { status: 409 });
+  return { cancelled: true };
+};
+```
+
+## 6. Free times
+
+```ts free-times.ts
+export default async (req, ctx) => {
+  const { room_id, day } = await req.json();
+  return ctx.sql`
+    select h::text as starts_at
+    from generate_series(${day}::date + time '09:00', ${day}::date + time '20:00', interval '1 hour') h
+    where not exists (
+      select 1 from bookings b
+      where b.room_id = ${room_id} and b.state <> 'cancelled'
+        and (b.state = 'confirmed' or b.held_until > now())
+        and tstzrange(b.starts_at, b.ends_at)
+            && tstzrange(h at time zone 'Africa/Lagos', (h + interval '1 hour') at time zone 'Africa/Lagos'))
+    order by h`;
+};
+```
+
+The list is a help to the person. It can be stale, which is why `book` still refuses overlaps.
+
+## 7. Release holds
+
+A schedule every five minutes tidies up: see [end trials and offers](/schedules/build-expiry#6-holds-that-lapse).
+
+```ts
+await ctx.sql`update bookings set state = 'cancelled'
+  where state = 'held' and held_until < now()`;
+```
+
+## 8. In the app
+
+<CodeGroup>
+```js JavaScript
+try {
+  const held = await pawabase.functions.call("book", { room_id, starts_at, hours: 2 });
+  pay(held.id, held.held_until);
+} catch (error) {
+  if (error.status === 409) showMessage("Someone just took that time.");
+  else throw error;
+}
+```
+
+```python Python
+from pawabase.errors import ConflictError
+
+try:
+    held = pawabase.functions.call("book", {"room_id": room, "starts_at": start, "hours": 2})
+except ConflictError:
+    print("Someone just took that time.")
+```
+</CodeGroup>
+
+Show the minutes left on the hold.
+
+## Test it
+
+<Steps>
+  <Step title="Book twice">
+    The same time: the second is 409.
+  </Step>
+  <Step title="Edges">
+    9 to 10 and 10 to 11 both work: ranges do not include the end.
+  </Step>
+  <Step title="At once">
+    Fire ten requests together; one wins.
+  </Step>
+  <Step title="Expire">
+    Set `held_until` to the past, book again: it works.
+  </Step>
+</Steps>
+
+```bash
+for i in $(seq 1 10); do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST "$PAWABASE_URL/functions/v1/book" \
+    -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+    -H "content-type: application/json" \
+    -d '{"room_id":"ROOM","starts_at":"2027-01-10T09:00:00Z","hours":1}' &
+done; wait
+```
+
+One `201`, nine `409`.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Hold | 15 minutes here |
+| Time of a run | 30 seconds |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The overlap error is a 500">
+    **Why:** the error text did not contain the constraint name.
+
+    **What to do:** log the message and match what your server says.
+  </Accordion>
+  <Accordion title="extension is not available">
+    **Why:** the database does not allow `btree_gist`.
+
+    **What to do:** ask your host, or use a unique index on room and hour slot.
+  </Accordion>
+  <Accordion title="A cancelled time cannot be booked">
+    **Why:** the constraint lacks the `where`.
+
+    **What to do:** add it.
+  </Accordion>
+  <Accordion title="Times are an hour off">
+    **Why:** the zone.
+
+    **What to do:** store moments with time zone, and convert for display.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Transactions" icon="/icons/database.svg" href="/database/transactions">Constraints and locks.</Card>
+  <Card title="A booking system" icon="/icons/database.svg" href="/guides/booking">The whole app.</Card>
+  <Card title="Reminders" icon="/icons/schedule.svg" href="/schedules/build-reminders">Before the visit.</Card>
+  <Card title="Payments" icon="/icons/webhooks.svg" href="/functions/build-payments">Take money.</Card>
+</CardGroup>

@@ -1,0 +1,232 @@
+---
+title: "Tutorial: a report people wait for"
+description: "Ask, wait and download."
+---
+
+A manager presses **Export** and wants a year of orders as a spreadsheet. It takes a while: too long to hold the page, short enough to wait for. The pattern is: ask, get a ticket at once, watch the ticket, download when it is ready.
+
+You will build it end to end: a table for tickets, a bucket for the files, a function to start, a function to build, and the button in your app.
+
+## The design
+
+```text
+button ─▶ ask-report ─▶ row in reports ─▶ queue build-report
+page  ──▶ watches the row ─▶ link when status = ready
+```
+
+## 1. Table and bucket
+
+<Steps>
+  <Step title="reports">
+    **Database** → **Create table** `reports`: `owner_id` (**Text (short)**, required), `kind` (**Text (short)**, required), `year` (**Integer**), `status` (**Choice**: `waiting`, `working`, `ready`, `failed`, default `waiting`), `file_key` (**Text (short)**), `rows` (**Integer**), `error` (**Text (short)**).
+  </Step>
+  <Step title="Owner">
+    **Settings** → **Owner field** `owner_id`. **Access** → **Each user sees and changes their own records**.
+  </Step>
+  <Step title="Bucket">
+    **Storage** → **New bucket** `reports`, private.
+  </Step>
+</Steps>
+
+## 2. Ask
+
+`ask-report`, **Signed-in users**, **SQL** on.
+
+```ts ask-report.ts
+export default async (req, ctx) => {
+  const { year } = await req.json();
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    return Response.json({ error: "bad year" }, { status: 422 });
+  }
+
+  const [busy] = await ctx.sql`
+    select id::text from reports
+    where owner_id = ${ctx.user.id} and year = ${year}
+      and status in ('waiting', 'working')
+      and created_at > now() - interval '10 minutes'`;
+  if (busy) return { id: busy.id };
+
+  const row = await ctx.admin.from("reports").create({
+    owner_id: ctx.user.id, kind: "orders", year,
+  });
+  await ctx.queue("build-report", { id: row.id }, { retries: 2, key: `report:${row.id}` });
+  return Response.json({ id: row.id }, { status: 202 });
+};
+```
+
+`202` means accepted: not ready yet. A second click gets the same ticket.
+
+## 3. Build
+
+`build-report`, **SQL** on, **Full access to data**, variables `PAWABASE_URL` and `PAWABASE_SECRET_KEY`.
+
+```ts build-report.ts
+function csv(value) {
+  const s = String(value ?? "");
+  const safe = /^[=+\-@]/.test(s) ? `'${s}` : s;
+  return /[",\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const report = await ctx.admin.from("reports").get(id);
+  if (report.status === "ready") return { skipped: true };
+  await ctx.admin.from("reports").update(id, { status: "working" });
+
+  try {
+    const rows = await ctx.sql`
+      select created_at::text as date, reference, buyer_email, total::float8 as total, status
+      from orders
+      where extract(year from created_at) = ${report.year}
+      order by created_at
+      limit 10000`;
+
+    const head = ["date", "reference", "buyer_email", "total", "status"];
+    const body = [head.join(",")]
+      .concat(rows.map((r) => head.map((k) => csv(r[k])).join(",")))
+      .join("\n");
+
+    const key = `${report.owner_id}/${id}.csv`;
+    const res = await fetch(`${ctx.env.PAWABASE_URL}/storage/v1/object/reports/${key}`, {
+      method: "POST",
+      headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "text/csv" },
+      body,
+    });
+    if (!res.ok) throw new Error(`upload ${res.status}`);
+
+    await ctx.admin.from("reports").update(id, { status: "ready", file_key: key, rows: rows.length });
+    return { rows: rows.length };
+  } catch (error) {
+    if (ctx.trigger.attempt >= 3) {
+      await ctx.admin.from("reports").update(id, { status: "failed", error: String(error.message).slice(0, 200) });
+    }
+    throw error;
+  }
+};
+```
+
+A cell that starts with `=`, `+`, `-` or `@` is run as a formula by spreadsheets, so it gets a quote in front. Check the upload address in your project's **API reference**.
+
+`limit 10000` is the most `ctx.sql` returns. For bigger reports, read in pages of 10,000 by the last date and join the text, or make one file per month.
+
+## 4. The button
+
+<CodeGroup>
+```js JavaScript
+async function exportYear(year, show) {
+  const { id } = await pawabase.functions.call("ask-report", { year });
+  show("Making your report…");
+
+  for (let i = 0; i < 120; i++) {
+    const r = await pawabase.from("reports").get(id);
+    if (r.status === "ready") {
+      const { url } = await pawabase.storage.from("reports").createSignedUrl(r.file_key, { expiresIn: 600 });
+      show(`Ready: ${r.rows} rows`);
+      window.location = url;
+      return;
+    }
+    if (r.status === "failed") return show("That did not work. Try again later.");
+    await new Promise((res) => setTimeout(res, 2000));
+  }
+  show("Still working. It will appear in your list.");
+}
+```
+
+```python Python
+import time
+
+def export_year(year):
+    ticket = pawabase.functions.call("ask-report", {"year": year})
+    for _ in range(120):
+        report = pawabase.from_("reports").get(ticket["id"])
+        if report["status"] == "ready":
+            return pawabase.storage.from_("reports").create_signed_url(report["file_key"], expires_in=600)
+        if report["status"] == "failed":
+            raise RuntimeError(report["error"])
+        time.sleep(2)
+    raise TimeoutError("still working")
+```
+</CodeGroup>
+
+The link stops working after ten minutes, so sharing it by chance is less of a risk.
+
+## 5. A list of past reports
+
+```js
+const past = await pawabase.from("reports").order("created_at", "desc").perPage(10).execute();
+```
+
+Rules show each person only their own.
+
+## 6. Or send it by mail
+
+If people wait more than a minute, mail the link when it is ready, at the end of `build-report`. A signed link in mail should last a few days, or point at your app where they sign in and download.
+
+## 7. Clean up
+
+Reports go out of date. Delete those older than 14 days, file first:
+
+```ts
+const old = await ctx.sql`
+  select id::text, file_key from reports
+  where created_at < now() - interval '14 days' limit 200`;
+```
+
+## Test it
+
+<Steps>
+  <Step title="Ask">
+    Run `ask-report` as a test user from **Code**.
+  </Step>
+  <Step title="Watch">
+    **Runs** shows `build-report`.
+  </Step>
+  <Step title="Open the file">
+    **Storage** → `reports`.
+  </Step>
+  <Step title="Break it">
+    Point the upload at a wrong address and see `failed` after three tries.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Rows from one query | 10,000 |
+| One run | 30 seconds |
+| Signed link | As long as you set |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="It stays working">
+    **Why:** the run failed without reaching the last try.
+
+    **What to do:** open **Runs** and read the error.
+  </Accordion>
+  <Accordion title="Upload 401 or 403">
+    **Why:** wrong key or bucket rules.
+
+    **What to do:** check the variable and the bucket.
+  </Accordion>
+  <Accordion title="The file is cut off">
+    **Why:** more than 10,000 rows.
+
+    **What to do:** page the query.
+  </Accordion>
+  <Accordion title="Someone sees another's report">
+    **Why:** rules are not set to the owner.
+
+    **What to do:** check **Access** and **Owner field**.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Share links" icon="/icons/files.svg" href="/files/share-links">Signed addresses.</Card>
+  <Card title="Show progress" icon="/icons/realtime.svg" href="/queues/follow">Without polling.</Card>
+  <Card title="Own records only" icon="/icons/rules.svg" href="/rules/own-rows">The rule used here.</Card>
+  <Card title="An order in steps" icon="/icons/queue.svg" href="/queues/build-steps">The next build.</Card>
+</CardGroup>

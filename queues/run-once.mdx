@@ -1,0 +1,254 @@
+---
+title: "Safe to run twice"
+description: "Payments and emails that happen once."
+---
+
+Every queue that promises not to lose work has the same small print: a job may run more than once. Your code sent the mail, and the server lost power before it could write "done". When it comes back it cannot know, so it runs the job again. A person replays a failed run that had done half its work. A service sends the same webhook twice.
+
+You cannot make this go away. You can make it harmless.
+
+## Three ways, from light to strong
+
+| Way | Stops | Costs |
+| --- | --- | --- |
+| A **key** on the job | Adding the same job twice | Nothing |
+| **Look before you act** | A later run of the same work | One read |
+| **Claim it in the database** | Even two runs at once | One row |
+
+For a total that is recalculated, do nothing: run it ten times and the answer is the same. For mail and money, use the last.
+
+## In Studio
+
+<Steps>
+  <Step title="Make a table of what was done">
+    **Database** → **Create table** `done_work`: `what` (**Text (short)**, required, unique), `at` (**Date & time**, default now). Access: **Private: secret keys and Studio only**.
+  </Step>
+  <Step title="Turn on SQL">
+    On the function, **Settings** → **Permissions** → **SQL**.
+  </Step>
+  <Step title="Test by running twice">
+    Press **Run** two times with the same body. The second should say it was done.
+  </Step>
+</Steps>
+
+## A key stops doubles at the door
+
+```ts
+await ctx.queue("send-receipt", { order_id }, { key: `receipt:${order_id}` });
+```
+
+This stops the second *add*. It does not stop one job running twice. It is the first line of defence, not the last.
+
+## Look before you act
+
+```ts send-receipt.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const order = await ctx.admin.from("orders").get(order_id);
+  if (order.receipt_sent_at) return { skipped: true };
+
+  await sendReceipt(order, ctx);
+  await ctx.admin.from("orders").update(order_id, { receipt_sent_at: new Date().toISOString() });
+  return { sent: true };
+};
+```
+
+This handles retries and replays. Two runs at the very same moment could both read "not sent", which is rare but possible.
+
+## Claim it first
+
+A unique row is a claim that only one run can win.
+
+```ts
+const [mine] = await ctx.sql`
+  insert into done_work (id, what)
+  values (gen_random_uuid()::text, ${`receipt:${order_id}`})
+  on conflict (what) do nothing
+  returning id::text`;
+if (!mine) return { skipped: "already done" };
+```
+
+Now do the work. If it fails, give the claim back, so a retry can try:
+
+```ts
+try {
+  await sendReceipt(order, ctx);
+} catch (error) {
+  await ctx.sql`delete from done_work where what = ${`receipt:${order_id}`}`;
+  throw error;
+}
+```
+
+If the server dies between the claim and the send, the claim stays and nothing is sent. Choose which mistake is worse:
+
+| Choice | Risk |
+| --- | --- |
+| Claim before | A send may be **lost** |
+| Claim after | A send may be **doubled** |
+
+For a newsletter, lose rather than double. For a password reset, double rather than lose. For money, neither: use the other side's key.
+
+## Money
+
+Payment services accept an **idempotency key**: the same key means the same charge, however often you send it.
+
+```ts charge.ts
+export default async (req, ctx) => {
+  const { invoice_id } = await req.json();
+  const invoice = await ctx.admin.from("invoices").get(invoice_id);
+  if (invoice.status === "paid") return { skipped: "paid" };
+
+  const res = await fetch(`${ctx.env.PAY_URL}/charges`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ctx.env.PAY_KEY}`,
+      "content-type": "application/json",
+      "idempotency-key": `invoice-${invoice_id}`,
+    },
+    body: JSON.stringify({ amount: invoice.amount, customer: invoice.payer }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`charge ${res.status}`);
+
+  await ctx.admin.from("invoices").update(invoice_id, { status: "paid" });
+  return { charged: true };
+};
+```
+
+The key is made from the invoice, so every try and every replay is the same charge. A timeout is safe to retry. Check the header name your service uses.
+
+## One update, one condition
+
+Changing a number is safe when the condition is inside the update:
+
+```sql
+update stock set left_count = left_count - 1
+where sku = $1 and left_count > 0
+returning left_count;
+```
+
+Running it twice takes two, though. So record that this order took its item:
+
+```ts
+const [taken] = await ctx.sql`
+  with claim as (
+    insert into done_work (id, what)
+    values (gen_random_uuid()::text, ${`stock:${order_id}`})
+    on conflict (what) do nothing returning 1
+  )
+  update stock set left_count = left_count - 1
+  where sku = ${sku} and left_count > 0 and exists (select 1 from claim)
+  returning left_count::int`;
+```
+
+The claim and the change are one statement, so both happen or neither. This is the strongest form: see [transactions](/database/transactions).
+
+## Events and webhooks
+
+Use the id that does not change:
+
+| Source | Stable id |
+| --- | --- |
+| A job | `ctx.trigger.id` for tries of one run |
+| An event | `ctx.event.id` |
+| A payment webhook | Their event id |
+| A schedule | The period, such as the date |
+
+`ctx.trigger.id` changes on a replay, so for work that must not repeat on replay, use the thing itself: the order id.
+
+## Test it
+
+Do not wait to find out in production.
+
+<Steps>
+  <Step title="Run twice">
+    **Run** the function two times with the same body.
+  </Step>
+  <Step title="Fail after the act">
+    Add `throw new Error("test")` right after the send. Watch the tries.
+  </Step>
+  <Step title="Count">
+    How many mails arrived? It should be one.
+  </Step>
+  <Step title="Remove the throw">
+    Deploy again.
+  </Step>
+</Steps>
+
+## A full example
+
+A welcome mail that is sent once, however it is called.
+
+```ts welcome.ts
+export default async (req, ctx) => {
+  const { user_id } = await req.json();
+  const claim = `welcome:${user_id}`;
+
+  const [mine] = await ctx.sql`
+    insert into done_work (id, what) values (gen_random_uuid()::text, ${claim})
+    on conflict (what) do nothing returning id::text`;
+  if (!mine) return { skipped: true };
+
+  try {
+    const user = await ctx.admin.from("profiles").get(user_id);
+    const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+      method: "POST",
+      headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ to: user.email, subject: "Welcome", text: "Glad you are here." }),
+    });
+    if (!res.ok) throw new Error(`mail ${res.status}`);
+    return { sent: true };
+  } catch (error) {
+    await ctx.sql`delete from done_work where what = ${claim}`;
+    throw error;
+  }
+};
+```
+
+Run it from an event, a queue and a schedule at once: the person gets one mail.
+
+## Keep the claims small
+
+Old claims add up. Remove those older than you need in your [nightly clean-up](/schedules/build-cleanup). Keep them longer than any replay you might do; 90 days is a fair choice.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Job key | Lives with the job history, 7 or 30 days |
+| Your table | As long as you keep it |
+| Atomic unit | One SQL statement |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Still sent twice">
+    **Why:** the claim was written after the send, and two runs came together.
+
+    **What to do:** claim first, or make the column **Unique**.
+  </Accordion>
+  <Accordion title="Never sent, though the job says done">
+    **Why:** an old claim is there.
+
+    **What to do:** delete the row for that key, and run again.
+  </Accordion>
+  <Accordion title="on conflict raises an error">
+    **Why:** `what` is not unique.
+
+    **What to do:** turn on **Unique** on the column.
+  </Accordion>
+  <Accordion title="Charged twice">
+    **Why:** no idempotency key, or a key that changes per try.
+
+    **What to do:** build it from the invoice.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Keys" icon="/icons/check.svg" href="/queues/keys">The first defence.</Card>
+  <Card title="Transactions" icon="/icons/database.svg" href="/database/transactions">All or nothing.</Card>
+  <Card title="Trying again" icon="/icons/queue.svg" href="/queues/retries">Why a job runs again.</Card>
+  <Card title="Paystack" icon="/icons/webhooks.svg" href="/guides/paystack">Taking money.</Card>
+</CardGroup>

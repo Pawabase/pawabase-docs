@@ -1,0 +1,221 @@
+---
+title: "Tutorial: invite a friend"
+description: "Codes, rewards and limits."
+---
+
+A person shares a code. A friend signs up with it, and both get something: a month free, a credit, a badge. It sounds simple and is where most cheating happens. This build rewards only real friends, once, and limits how much anyone can earn.
+
+## The rules to decide first
+
+| Question | Our answer |
+| --- | --- |
+| When is the reward given? | When the friend **pays**, not when they sign up |
+| Can you use your own code? | No |
+| Can a person be invited twice? | No, once per account |
+| Most rewards per person? | 20 |
+| How long is a code good? | For ever, unless turned off |
+
+Rewarding at sign-up is what invites fake accounts. Reward the thing you care about.
+
+## 1. Tables
+
+<Steps>
+  <Step title="invite_codes">
+    **Database** → **Create table** `invite_codes`: `code` (**Text (short)**, required, unique), `owner_id` (**Text (short)**, required, unique), `off` (**Yes / no**, default false).
+  </Step>
+  <Step title="invites">
+    `invites`: `code` (**Text (short)**, required), `inviter_id` (**Text (short)**, required), `friend_id` (**Text (short)**, required, unique), `state` (**Choice**: `joined`, `rewarded`, `rejected`, default `joined`), `why` (**Text (short)**).
+  </Step>
+  <Step title="credits">
+    `credits`: `user_id` (**Text (short)**, required), `amount` (**Number**, required), `reason` (**Text (short)**), `ref` (**Text (short)**, required, unique).
+  </Step>
+</Steps>
+
+All **Private: secret keys and Studio only**. Functions do all the work.
+
+The unique column on `friend_id` means a person is invited once, and `ref` means a credit is given once. Two database rules do most of the security.
+
+## 2. Get my code
+
+`my-code`, **Signed-in users**, **SQL** on.
+
+```ts my-code.ts
+const LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+export default async (req, ctx) => {
+  const [have] = await ctx.sql`select code from invite_codes where owner_id = ${ctx.user.id}`;
+  if (have) return have;
+
+  const bytes = crypto.getRandomValues(new Uint8Array(7));
+  const code = [...bytes].map((b) => LETTERS[b % LETTERS.length]).join("");
+  const [made] = await ctx.sql`
+    insert into invite_codes (id, code, owner_id)
+    values (gen_random_uuid()::text, ${code}, ${ctx.user.id})
+    on conflict (owner_id) do update set owner_id = excluded.owner_id
+    returning code`;
+  return made;
+};
+```
+
+## 3. Join with a code
+
+`use-code`, **Signed-in users**, **SQL** on. Call it right after sign-up.
+
+```ts use-code.ts
+export default async (req, ctx) => {
+  const { code } = await req.json();
+  const [invite] = await ctx.sql`
+    select owner_id from invite_codes where code = upper(${String(code ?? "").trim()}) and not off`;
+  if (!invite) return Response.json({ error: "That code does not work." }, { status: 422 });
+  if (invite.owner_id === ctx.user.id) {
+    return Response.json({ error: "You cannot use your own code." }, { status: 422 });
+  }
+
+  const [paid] = await ctx.sql`select 1 from payments where user_id = ${ctx.user.id} limit 1`;
+  if (paid) return Response.json({ error: "Codes are for new accounts." }, { status: 422 });
+
+  const [row] = await ctx.sql`
+    insert into invites (id, code, inviter_id, friend_id)
+    values (gen_random_uuid()::text, upper(${code}), ${invite.owner_id}, ${ctx.user.id})
+    on conflict (friend_id) do nothing
+    returning id::text`;
+  if (!row) return Response.json({ error: "You already used a code." }, { status: 409 });
+  return { joined: true };
+};
+```
+
+## 4. Reward on payment
+
+Call this from your [payment webhook](/functions/build-payments) once the friend paid.
+
+```ts reward.ts
+const AMOUNT = 5;
+const MOST = 20;
+
+export default async (req, ctx) => {
+  const { friend_id } = await req.json();
+
+  const [invite] = await ctx.sql`
+    select id::text, inviter_id from invites where friend_id = ${friend_id} and state = 'joined'`;
+  if (!invite) return { skipped: true };
+
+  const [{ n }] = await ctx.sql`
+    select count(*)::int as n from invites where inviter_id = ${invite.inviter_id} and state = 'rewarded'`;
+  if (n >= MOST) {
+    await ctx.sql`update invites set state = 'rejected', why = 'limit' where id = ${invite.id}`;
+    return { skipped: "limit" };
+  }
+
+  await ctx.sql`
+    with mine as (
+      update invites set state = 'rewarded' where id = ${invite.id} and state = 'joined' returning inviter_id, friend_id
+    )
+    insert into credits (id, user_id, amount, reason, ref)
+    select gen_random_uuid()::text, v.user_id, ${AMOUNT}, 'invite', 'invite:' || ${invite.id} || ':' || v.who
+    from mine, lateral (values (mine.inviter_id, 'inviter'), (mine.friend_id, 'friend')) as v(user_id, who)
+    on conflict (ref) do nothing`;
+  return { rewarded: true };
+};
+```
+
+The state change and both credits are one statement. Either all happen or none, and a second call finds no `joined` row.
+
+Keep `reward` closed to people; only your webhook calls it, with `ctx.queue`:
+
+```ts
+await ctx.queue("reward", { friend_id }, { key: `reward:${friend_id}` });
+```
+
+## 5. In the app
+
+<CodeGroup>
+```js JavaScript
+const { code } = await pawabase.functions.call("my-code");
+const link = `https://yourapp.com/join?code=${code}`;
+await navigator.clipboard.writeText(link);
+
+// on the join page, after sign-up
+const url = new URL(location.href);
+if (url.searchParams.get("code")) {
+  await pawabase.functions.call("use-code", { code: url.searchParams.get("code") });
+}
+```
+
+```python Python
+code = pawabase.functions.call("my-code")["code"]
+pawabase.functions.call("use-code", {"code": code})
+```
+</CodeGroup>
+
+Keep the code in the browser while the person signs up, so it survives a mail confirmation.
+
+## 6. Watch for cheating
+
+```sql
+select inviter_id, count(*) as joined,
+       count(*) filter (where state = 'rewarded') as paid
+from invites group by 1 order by joined desc limit 20;
+```
+
+Many joins and no payments is a sign. A person with many friends on one network or one card is another. Keep the right to reject.
+
+```sql
+update invites set state = 'rejected', why = 'looks fake' where inviter_id = 'ID' and state = 'joined';
+```
+
+## 7. Tell the inviter
+
+At the end of `reward`, queue a mail: see [send mail from a function](/functions/mail).
+
+## Test it
+
+<Steps>
+  <Step title="Two test users">
+    Ada gets a code; Bo uses it.
+  </Step>
+  <Step title="Own code">
+    Ada uses hers: refused.
+  </Step>
+  <Step title="Pay">
+    Run `reward` for Bo: two credits.
+  </Step>
+  <Step title="Again">
+    Run again: nothing.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Rewards per person | 20 here |
+| Codes | One per person |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Rewarded twice">
+    **Why:** `ref` is not unique.
+
+    **What to do:** make it **Unique**.
+  </Accordion>
+  <Accordion title="No reward">
+    **Why:** the webhook did not call, or the invite was not `joined`.
+
+    **What to do:** look at `invites` and **Runs**.
+  </Accordion>
+  <Accordion title="column does not exist">
+    **Why:** `payments` differs in your app.
+
+    **What to do:** use your own test for "new".
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="A payment webhook" icon="/icons/webhooks.svg" href="/functions/build-payments">Where reward is called.</Card>
+  <Card title="Transactions" icon="/icons/database.svg" href="/database/transactions">One statement.</Card>
+  <Card title="Export CSV" icon="/icons/files.svg" href="/functions/build-export">Reports.</Card>
+  <Card title="Run once" icon="/icons/check.svg" href="/queues/run-once">Claims.</Card>
+</CardGroup>

@@ -1,0 +1,226 @@
+---
+title: "Tutorial: undo for ten seconds"
+description: "Wait before it is final."
+---
+
+A person presses Send and notices the mistake a second later. Good mail apps give a few seconds to undo. The trick is simple: do not send yet. Put the send in the queue with a short delay, and let the undo change the row the job will look at.
+
+You will build it for a "send message" button, and use the same pattern for delete.
+
+## The idea
+
+```text
+Send ─▶ message saved as "pending" ─▶ job in 10 s
+Undo ─▶ message set to "cancelled"
+job  ─▶ still pending? send : do nothing
+```
+
+The job decides at the last moment. There is nothing to cancel in the queue.
+
+## 1. Table
+
+**Database** → **Create table** `messages`: `to_email` (**Email**, required), `body` (**Text (long)**, required), `state` (**Choice**: `pending`, `sending`, `sent`, `cancelled`, `failed`, default `pending`), `owner_id` (**Text (short)**), `send_after` (**Date & time**). **Owner field** `owner_id`; **Access**: **Each user sees and changes their own records**, but see below.
+
+A person should be able to cancel but not to mark a message `sent`. Keep the changes in your functions: set **Access** so signed-in users can **See the list** and **Open one record** of their own, and nobody can add, edit or delete. Functions do the writing.
+
+## 2. Send
+
+`send-message`, **Signed-in users**, **Full access to data**.
+
+```ts send-message.ts
+const WAIT = 10;
+
+export default async (req, ctx) => {
+  const { to, body } = await req.json();
+  if (!to || !body) return Response.json({ error: "missing" }, { status: 422 });
+
+  const msg = await ctx.admin.from("messages").create({
+    to_email: to, body, owner_id: ctx.user.id,
+    send_after: new Date(Date.now() + WAIT * 1000).toISOString(),
+  });
+  await ctx.queue("deliver", { id: msg.id }, { delay: WAIT, key: `deliver:${msg.id}` });
+  return Response.json({ id: msg.id, undo_seconds: WAIT }, { status: 202 });
+};
+```
+
+## 3. Undo
+
+`undo-message`, **Signed-in users**, **SQL** on.
+
+```ts undo-message.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const [m] = await ctx.sql`
+    update messages set state = 'cancelled'
+    where id = ${id} and owner_id = ${ctx.user.id} and state = 'pending'
+    returning id::text`;
+  if (!m) return Response.json({ error: "too late" }, { status: 409 });
+  return { cancelled: true };
+};
+```
+
+The condition is the whole safety: only a `pending` message of yours can be cancelled.
+
+## 4. Deliver
+
+```ts deliver.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+
+  const [m] = await ctx.sql`
+    update messages set state = 'sending'
+    where id = ${id} and state = 'pending'
+    returning to_email, body`;
+  if (!m) return { skipped: true };
+
+  try {
+    const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+      method: "POST",
+      headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ to: m.to_email, subject: "A message", text: m.body }),
+    });
+    if (!res.ok) throw new Error(`mail ${res.status}`);
+  } catch (error) {
+    await ctx.sql`update messages set state = 'pending' where id = ${id}`;
+    if (ctx.trigger.attempt >= 5) {
+      await ctx.sql`update messages set state = 'failed' where id = ${id}`;
+    }
+    throw error;
+  }
+
+  await ctx.sql`update messages set state = 'sent' where id = ${id}`;
+  return { sent: true };
+};
+```
+
+The first statement takes the message. Undo after that finds it is `sending` and says too late. There is no moment where both win.
+
+## 5. The button
+
+<CodeGroup>
+```js JavaScript
+async function send(to, body, ui) {
+  const { id, undo_seconds } = await pawabase.functions.call("send-message", { to, body });
+  let left = undo_seconds;
+  const timer = setInterval(() => {
+    left -= 1;
+    ui.text(left > 0 ? `Sending in ${left}…` : "Sent");
+    if (left <= 0) { clearInterval(timer); ui.hideUndo(); }
+  }, 1000);
+
+  ui.onUndo(async () => {
+    clearInterval(timer);
+    try {
+      await pawabase.functions.call("undo-message", { id });
+      ui.text("Cancelled");
+    } catch {
+      ui.text("Too late, it was sent.");
+    }
+  });
+}
+```
+
+```python Python
+message = pawabase.functions.call("send-message", {"to": "bo@example.com", "body": "Hi"})
+
+# later, if the person asks
+from pawabase.errors import PawabaseError
+try:
+    pawabase.functions.call("undo-message", {"id": message["id"]})
+except PawabaseError as error:
+    if error.status_code == 409:
+        print("too late")
+    else:
+        raise
+```
+</CodeGroup>
+
+Show a little less time than the server waits, so a click in the last second still lands. Ten seconds on the server and nine on the screen is a good pair.
+
+## 6. Delete with undo
+
+The same shape, with a longer delay.
+
+```ts delete-project.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  await ctx.admin.from("projects").update(id, { deleted_at: new Date().toISOString() });
+  await ctx.queue("purge-project", { id }, { delay: 30 * 24 * 3600, key: `purge:${id}` });
+  return { undo_days: 30 };
+};
+```
+
+```ts purge-project.ts
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const p = await ctx.admin.from("projects").maybeGet(id);
+  if (!p?.deleted_at) return { kept: true };     // restored meanwhile
+  await ctx.admin.from("projects").delete(id);
+  return { purged: true };
+};
+```
+
+Restore is setting `deleted_at` back to empty. If they delete again, a key from the first delete would stop the second job, so put the time in the key: `purge:${id}:${deletedAt}`. See [soft delete](/database/soft-delete).
+
+## 7. Cover for a lost job
+
+If the queue was full when a message was saved, the send would never happen. A schedule every minute catches them:
+
+```ts
+const late = await ctx.sql`
+  select id::text from messages
+  where state = 'pending' and send_after < now() - interval '2 minutes' limit 100`;
+for (const m of late) await ctx.queue("deliver", { id: m.id }, { key: `late:${m.id}` });
+```
+
+## Test it
+
+<Steps>
+  <Step title="Send and wait">
+    The mail appears after about ten seconds.
+  </Step>
+  <Step title="Send and undo">
+    Nothing arrives, and the run says `skipped`.
+  </Step>
+  <Step title="Undo late">
+    After 15 seconds, the answer is 409.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Delay | Up to 30 days |
+| Precision | A second or two |
+
+A job starts when its time comes and a place is free, so the window on the server is at least the delay. Do not promise the person more than you give.
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Undo says too late at once">
+    **Why:** the delay is missing, so the job already ran.
+
+    **What to do:** check `delay` is in the third argument.
+  </Accordion>
+  <Accordion title="Sent although cancelled">
+    **Why:** deliver did not change the state first.
+
+    **What to do:** claim with the `update … returning` above.
+  </Accordion>
+  <Accordion title="Stays pending">
+    **Why:** the job was never added or failed.
+
+    **What to do:** the catch-up schedule.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Run later" icon="/icons/queue.svg" href="/queues/delay">Delays.</Card>
+  <Card title="Remove safely" icon="/icons/database.svg" href="/database/soft-delete">Undo for longer.</Card>
+  <Card title="Stop and cancel" icon="/icons/check.svg" href="/queues/stop">Cancel a job itself.</Card>
+  <Card title="Functions" icon="/icons/functions.svg" href="/functions/overview">What runs here.</Card>
+</CardGroup>

@@ -1,0 +1,609 @@
+---
+title: "How a schedule runs"
+description: "From the clock to a finished run."
+---
+
+A schedule is a row that says which function to start, and when. The clock looks at those rows. When one is due, the server puts a job in the queue. A worker runs the function. The run is written down. Then the schedule is given its next time.
+
+This page follows that path. It does not teach cron or time zones in depth. Those have pages of their own.
+
+The SDKs have no method of their own for schedules. Use the general request call with the secret key.
+
+## A schedule you can follow
+
+Deploy a small function, attach a schedule that repeats every minute, then watch the pieces.
+
+```ts tick.ts
+export default async (req: Request, ctx: any) => {
+  const body = (await req.json()) ?? {};
+  console.log("started by", ctx.trigger.kind, "try", ctx.trigger.attempt);
+  return { at: new Date().toISOString(), body };
+};
+```
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `tick`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `tick.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Add the schedule">
+    Open `tick` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`1m`). Press **Save**.
+  </Step>
+</Steps>
+
+```json
+{
+  "id": "01KDJ4…",
+  "function": "tick",
+  "kind": "schedule",
+  "cron": null,
+  "every": "1m",
+  "timezone": "UTC",
+  "data": null,
+  "enabled": true,
+  "next_at": "2026-12-28T08:21:00Z",
+  "created_at": "2026-12-28T08:20:00Z",
+  "last_run": null
+}
+```
+
+The first run is one minute from now. After that, the same path repeats.
+
+## In Studio
+
+<Steps>
+  <Step title="Open the schedule">
+    Go to **Functions**, then **Schedules**, and press the row for `tick`.
+  </Step>
+  <Step title="Read Next runs">
+    The coming times are listed in the schedule's zone. They are worked out with the same code that plans them.
+  </Step>
+  <Step title="Watch a run">
+    Wait until **Next run** passes, or press **Run now**. Each run appears below, with logs.
+  </Step>
+  <Step title="Open a run">
+    Press a run to see the body it was given, what it returned, and how long it took.
+  </Step>
+</Steps>
+
+## What is stored
+
+A schedule is a trigger with `kind` of `schedule`. The row holds:
+
+| Field | What it is for |
+| --- | --- |
+| `function` | Which function to start |
+| `cron` or `every` | When. One of the two, never both |
+| `timezone` | Whose clock a cron expression uses. Default `UTC` |
+| `data` | The body the function gets |
+| `enabled` | Whether the clock may start it |
+| `next_at` | The next due time, in UTC |
+| `last_job` | The latest run, used to fill `last_run` |
+
+When you create a schedule, the server checks the time, works out `next_at` from now, and writes the row. `every` is stored as seconds and shown back as `1m`, `2h` or `90s`.
+
+<CodeGroup>
+```js JavaScript
+const { data } = await admin.http.request({
+  path: "/functions/v1/manage/functions/tick/triggers",
+});
+console.log(data);
+```
+
+```python Python
+print(admin.request("GET", "/functions/v1/manage/functions/tick/triggers"))
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/functions/tick/triggers" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+That list holds every trigger of the function, events as well as schedules.
+
+## The clock looks about once a second
+
+A loop on the server looks for schedules that are due. When none are due, it sleeps for one second. When some were due, it wakes the queue and looks again at once.
+
+Each look takes at most 100 due schedules, oldest `next_at` first. With several servers, each row is locked so that only one server takes it.
+
+So a run starts close to `next_at`, not on the exact millisecond. Expect a second or two. On a busy server it can be more, because the function then waits for a free worker.
+
+The clock only considers rows where `enabled` is true, `kind` is `schedule`, and `next_at` is now or in the past.
+
+## Due means a job, not a call
+
+When a schedule is due, the server does not run the function inside the clock loop. It puts a job in the queue:
+
+| Job field | Value |
+| --- | --- |
+| Kind | A function run |
+| Target | The function name |
+| Started by | `schedule` |
+| Payload | `{ "data": …, "schedule": "<id>" }` |
+| Unique key | The schedule id and the due time |
+
+The unique key means the same due time is not queued twice if two looks race. **Run now** does not use that key, so a hand start can sit beside a planned one.
+
+After the job is queued, the schedule's `next_at` is moved forward, and `last_job` points at the new run.
+
+If the last run is still `waiting` or `running`, this due time is skipped. `next_at` still moves forward. The one after starts as planned. See [Late, missed and overlapping runs](/schedules/missed-and-overlap).
+
+## The next time is planned at once
+
+The clock does not wait for the function to finish before it plans the next time. Planning and queueing are one transaction.
+
+For `every`, the next time keeps the old rhythm. A schedule made at 10:20 with `1h` is due at 11:20, 12:20, and so on. If the server was off until 13:10, the job runs once, and the next time is 14:20. Missed hours are not replayed one by one.
+
+For `cron`, the next time is the first match after now, in the schedule's zone.
+
+When you change a schedule, the next time is worked out anew from now. For `every`, the rhythm starts again at the moment of the change.
+
+## A worker runs the function
+
+The queue hands the job to a worker. The worker builds a request for the function:
+
+- Method `POST`
+- Header `content-type: application/json`
+- Body: the schedule's `data`, or `null`
+- `ctx.user`: `null`
+- `ctx.trigger`: `{ "kind": "schedule", "id": "<run id>", "attempt": 1 }`
+
+The run id in `ctx.trigger.id` is the job's id.
+
+```ts
+export default async (req: Request, ctx: any) => {
+  const given = (await req.json()) ?? {};
+  return {
+    kind: ctx.trigger.kind,
+    run: ctx.trigger.id,
+    attempt: ctx.trigger.attempt,
+    given,
+    user: ctx.user,
+  };
+};
+```
+
+`ctx.pawabase` has no person behind it. Rules that need a signed-in user will hide rows. Use `ctx.admin` (with `admin: true` on the function) or `ctx.sql` (with `sql: true`).
+
+What you return is kept with the run, up to a size limit. A small summary is enough: `{ packed: 12 }`.
+
+## What comes back from a run
+
+<CodeGroup>
+```js JavaScript
+const { data } = await admin.http.request({
+  path: "/functions/v1/manage/runs",
+  query: { function: "tick", started_by: "schedule" },
+});
+console.log(data[0]);
+```
+
+```python Python
+runs = admin.request(
+    "GET",
+    "/functions/v1/manage/runs",
+    params={"function": "tick", "started_by": "schedule"},
+)
+print(runs["data"][0])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/runs?function=tick&started_by=schedule" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+```json
+{
+  "id": "01KDJ5…",
+  "kind": "job",
+  "target": "tick",
+  "state": "done",
+  "started_by": "schedule",
+  "attempts": 1,
+  "max_attempts": 5,
+  "duration_ms": 42,
+  "error": null
+}
+```
+
+One run, with logs:
+
+<CodeGroup>
+```js JavaScript
+const run = await admin.http.request({
+  path: "/functions/v1/manage/runs/01KDJ5",
+});
+console.log(run.payload, run.result, run.logs);
+```
+
+```python Python
+run = admin.request("GET", "/functions/v1/manage/runs/01KDJ5")
+print(run["payload"], run["result"], run["logs"])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/runs/$RUN_ID" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+`payload` holds the `data` and the schedule id. `result` holds the status and the body the function returned. `logs` holds what `console.log` wrote.
+
+States you will see: `waiting`, `running`, `done`, `failed`, `cancelled`.
+
+## When the function throws
+
+A run that throws is tried again. There are five tries in all. The waits are about 10 seconds, 30 seconds, 2 minutes and 10 minutes, with a little jitter so that many failures do not retry in lockstep.
+
+`ctx.trigger.attempt` is 1 on the first try, then 2, and so on.
+
+While those tries are still going, the job is still `waiting` or `running`. The clock treats that as "still going" and skips later due times of the same schedule.
+
+If the fifth try fails, the run is `failed`. The schedule itself is not turned off. The next due time still comes.
+
+An answer with status 400 or another 4xx is not tried again. The same data would get the same answer.
+
+If the function is gone, the run gives up.
+
+A run has 30 seconds unless the function was deployed with a shorter `timeout`. After that the try fails with a timeout.
+
+## Run now uses the same path
+
+**Run now** puts a job in the same queue, with the same `started_by` of `schedule`, and the same payload shape. It does not change `next_at`. It does not wait for the last run to finish. It does not check `enabled`.
+
+<Steps>
+  <Step title="Run it now">
+    Open `tick` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+<Steps>
+  <Step title="Run it now">
+    Open `tick` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+```json
+{ "id": "01KDJ6…" }
+```
+
+The public address always sends the schedule's stored `data`. Studio can start a run with other data. [Run one now](/schedules/run-now) is the page for that.
+
+## Several servers
+
+The due rows are locked with skip-locked. One server takes a schedule. The others leave it.
+
+The unique key on the job is a second guard for the same due time.
+
+You do not need a leader election in your app. One project, one clock path, even when you run more than one copy of the server.
+
+## Late, but once
+
+If the server is off at the due time, the row stays due. When the server is back, the clock sees `next_at` in the past and queues one job. Then it plans the next time after now, still on the old rhythm for `every`.
+
+So do not write "handle the last hour". Write "handle everything since last time". [Late, missed and overlapping runs](/schedules/missed-and-overlap) goes through the cases.
+
+## At least once
+
+If the server stops after the function did its work, but before the job was marked done, the job can run again. Make the work safe to repeat. [Do the work once](/schedules/run-once) is the page for that.
+
+The bakery list in the first tutorial is safe: a second run finds the row already there. Sending mail is not, unless you write down that you sent it.
+
+## History
+
+Runs stay for 7 days. Runs that failed stay for 30 days. After that they are swept. The schedule row stays until you delete it.
+
+`last_run` on the schedule is the latest job, even after older runs have gone.
+
+The job also writes `last_at` on the row when it is queued. The public list of schedules shows `last_run`, not `last_at`. Studio's table uses `last_at` for the **Last run** column.
+
+## The schedule id travels with the job
+
+The payload of a planned run, and of **Run now**, is:
+
+```json
+{ "data": { "days": 7 }, "schedule": "01KDJ4…" }
+```
+
+The function reads `data` as its body. It does not see the schedule id in `req`.
+
+If two schedules start the same function, that field is how you tell them apart after the fact. The body can carry a name as well. [Send data with a schedule](/schedules/send-data) is the page for that.
+
+## Studio lists the next five times
+
+When Studio opens one schedule, it asks for the row and then walks the same planner five times. Those times are `upcoming`. They are shown in the schedule's zone.
+
+It gives `next_at` only. To see later times, open the schedule in Studio, or walk the planner yourself from `next_at`.
+
+While a schedule is off, `next_at` comes back as `null` on the public address, even though the row still holds a time. Turning it on works the next time out from now. [Pause and resume](/schedules/pause) covers that.
+
+## Creating and changing is written in the audit
+
+Each create, change, delete and **Run now** writes an audit row:
+
+| Action | Target | What is kept |
+| --- | --- | --- |
+| `trigger.created` | The function name | `cron` or `every` |
+| `trigger.changed` | The function name | `cron`, `every`, `enabled` |
+| `trigger.deleted` | The function name | The schedule `id` |
+| `trigger.run` | The function name | The schedule `id` |
+
+Read them at `/control/v1/audit`. [Who changed what](/monitor/audit) is the page for that list.
+
+## Deleting the function takes its schedules with it
+
+A schedule belongs to one function. The table `fn.triggers` points at `fn.functions` and is removed when the function is. There is no leftover row that still tries to start a name that is gone.
+
+If a job is already in the queue when the function is deleted, that run gives up. Later due times never come, because the schedule row is gone too.
+
+## When the clock itself fails
+
+If a look at due schedules throws, the loop writes the error and waits five seconds, then looks again. Rows stay due. Nothing is marked as missed.
+
+If a schedule cannot work out a next time, the error is logged and `next_at` is set to `null`. The clock then stops seeing it as due, because `next_at <= now()` is no longer true. That is rare: a cron that never matches, or a zone that was stored and later cannot be read. Change the schedule so a next time can be planned again.
+
+## The queue does not refuse a schedule
+
+Calls from outside can wait only so many at once. Work that a schedule starts is not refused for that reason. The job is queued, then waits for a worker like any other job.
+
+A run that is waiting still counts as "still going". The next due time of the same schedule is skipped until that job is done, failed or cancelled.
+
+## Who may start the function
+
+The clock does not send an API key. It does not go through the function's public address. Access on the function (`public`, `key`, `signed_in`, or a list of roles) is for people who call `/functions/v1/{name}`. A schedule still starts the function.
+
+That is why many scheduled functions use `access: ["nobody"]`: a role nobody holds, so a browser cannot call them, while the clock still can. The secret key can still call them, because a service key is let in.
+
+## Plan limits count every schedule
+
+On Pawabase Cloud, creating a schedule asks whether the plan has room. Base allows 10, Pro 50, Enterprise 100. Schedules that are off still count. On your own server there is no such cap.
+
+The answer when there is no room is `402` with `plan_limit`. `details` holds `limit`, `allowed` and `used`.
+
+<Steps>
+  <Step title="Add the schedule">
+    Open `tick` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`1h`). Press **Save**.
+  </Step>
+</Steps>
+
+## Options on the schedule
+
+| Field | Default | What it is |
+| --- | --- | --- |
+| `kind` | `schedule` when there is no `event` | `schedule` |
+| `every` | | `"30s"`, `"5m"`, `"2h"`, `"1d"` or a number of seconds |
+| `cron` | | Five parts |
+| `timezone` | `UTC` | A region and city. Counts for `cron` |
+| `data` | none | The body |
+| `enabled` | `true` | Whether the clock starts it |
+
+What comes back as well:
+
+| Field | What it is |
+| --- | --- |
+| `id` | The schedule's id |
+| `function` | Which function it starts |
+| `next_at` | When it runs next. `null` while it is off |
+| `last_run` | `id`, `state`, `at` and `error` of the latest run |
+| `created_at` | When it was made |
+
+## From your own server
+
+A schedule here is a good fit when the work is a function, must run once across several servers, and should retry. A timer inside Node or FastAPI is a good fit when the work needs more than 30 seconds, or is not JavaScript.
+
+The two can share. A schedule here can wake your server with a call.
+
+```ts wake.ts
+export default async (req: Request, ctx: any) => {
+  const answer = await fetch("https://jobs.example.com/tick", {
+    method: "POST",
+    headers: { authorization: `Bearer ${ctx.env.JOBS_TOKEN}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!answer.ok) throw new Error(`Jobs said ${answer.status}`);
+};
+```
+
+<CodeGroup>
+```ts Next.js
+// app/api/tick/route.ts
+import { after } from "next/server";
+
+export async function POST(req: Request) {
+  if (req.headers.get("authorization") !== `Bearer ${process.env.JOBS_TOKEN}`) {
+    return new Response("No", { status: 401 });
+  }
+  after(() => doTheWork());
+  return new Response(null, { status: 202 });
+}
+```
+
+```js Node
+app.post("/tick", (req, res) => {
+  if (req.headers.authorization !== `Bearer ${process.env.JOBS_TOKEN}`) {
+    return res.sendStatus(401);
+  }
+  res.sendStatus(202);
+  doTheWork().catch(console.error);
+});
+```
+
+```python FastAPI
+import os
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+
+app = FastAPI()
+
+@app.post("/tick", status_code=202)
+def tick(tasks: BackgroundTasks, authorization: str = Header()):
+    if authorization != f"Bearer {os.environ['JOBS_TOKEN']}":
+        raise HTTPException(401)
+    tasks.add_task(do_the_work)
+```
+</CodeGroup>
+
+A React screen never holds the secret key. If staff need to see whether last night ran, let your server list schedules and return a small summary.
+
+```jsx
+export function LastNight({ last }) {
+  if (!last) return <p>No run yet.</p>;
+  return (
+    <p>
+      {last.state} at {last.at}
+    </p>
+  );
+}
+```
+
+## A full example
+
+A clinic keeps appointments. Every ten minutes a function marks no-shows: booked slots whose start was more than 20 minutes ago, and nobody checked in.
+
+```ts mark-no-shows.ts
+export default async (req: Request, ctx: any) => {
+  const marked = await ctx.sql`
+    update appointments
+    set status = 'no_show'
+    where status = 'booked'
+      and starts_at < now() - interval '20 minutes'
+    returning id`;
+
+  console.log("Marked", marked.length);
+  return { marked: marked.length };
+};
+```
+
+The update is safe to repeat. A second run finds nothing left with `status = 'booked'` in that window.
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `mark-no-shows`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `mark-no-shows.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **SQL**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `mark-no-shows` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`10m`). Press **Save**.
+  </Step>
+  <Step title="Run it now">
+    Open `mark-no-shows` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+<Steps>
+  <Step title="Tell it when to run">
+    Open `mark-no-shows` in **Functions**, go to **Triggers** and press **New trigger**. Choose **When something happens**, type `the event` under **Event** and press **Save**.
+  </Step>
+  <Step title="Run it now">
+    Open `mark-no-shows` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```python Python
+import time
+from pathlib import Path
+for _ in range(10):
+    run = admin.request("GET", f"/functions/v1/manage/runs/{started['id']}")
+    if run["state"] in ("done", "failed"):
+        print(run["state"], run["result"], run["logs"])
+        break
+    time.sleep(0.5)
+```
+
+```bash HTTP
+ID=$(echo "$SCHEDULE" | jq -r .id)
+curl "$PAWABASE_URL/functions/v1/manage/runs/$RUN" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+Follow the path once:
+
+1. The row is stored with `every` of 10 minutes and a `next_at`.
+2. **Run now** queues a job without moving `next_at`.
+3. A worker runs `mark-no-shows` with `ctx.trigger.kind` of `schedule`.
+4. The return value `{ marked: n }` is kept on the run.
+5. Ten minutes after create, the clock queues the next job on its own.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Clock look | About once a second, 100 due schedules a look |
+| Shortest `every` | 10 seconds |
+| Longest `every` | 31 days |
+| Time of one run | 30 seconds |
+| Tries of one run | 5 in all |
+| Runs of one schedule at the same time | 1 from the clock |
+| History | 7 days, 30 days for failed runs |
+| Schedules on Pawabase Cloud | 10 on Base, 50 on Pro, 100 on Enterprise |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="next_at is in the past and nothing runs">
+    The last run may still be `waiting` or `running`, including retries. Look at **Runs**. If the function is gone, the job fails. If Functions is not running in this project, Studio says so.
+  </Accordion>
+  <Accordion title="The run starts a few seconds late">
+    The clock looks about once a second, then the job waits for a worker. A small delay is normal.
+  </Accordion>
+  <Accordion title="Runs are missing">
+    A previous run was still going, so later due times were skipped. Make each run shorter, or run less often.
+  </Accordion>
+  <Accordion title="It ran twice">
+    **Run now** sits beside the planned times. Two schedules can start the same function. A crash can also retry a job that had already done its work.
+  </Accordion>
+  <Accordion title="state stays waiting">
+    The queue is busy, or the job is waiting to try again. Read `attempts` on the run.
+  </Accordion>
+  <Accordion title="504 or a timeout in the history">
+    The function outgrew 30 seconds. Hand work to the queue, or do a little on each run.
+  </Accordion>
+  <Accordion title="ctx.user is null">
+    That is expected. Nobody is signed in. Use `ctx.admin` or `ctx.sql`.
+  </Accordion>
+  <Accordion title="last_run is null">
+    The schedule has not run yet, not even by hand.
+  </Accordion>
+  <Accordion title="401 missing_api_key">
+    These addresses need the secret key.
+  </Accordion>
+  <Accordion title="402 plan_limit">
+    Pawabase Cloud has no room for another schedule. Off schedules count too. Remove one, or put more work on a schedule you already have.
+  </Accordion>
+  <Accordion title="The schedule vanished when the function was deleted">
+    Schedules belong to the function. Deleting the function deletes them. Deploy the function again, then attach the schedule again.
+  </Accordion>
+  <Accordion title="next_at is empty while the schedule is on">
+    The planner could not find a next time. Change the cron or the zone, then save. The next time is worked out from now.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Your first schedule" icon="/icons/schedule.svg" href="/schedules/first-schedule">
+    A job every morning, from start to finish.
+  </Card>
+  <Card title="Late, missed and overlapping" icon="/icons/schedule.svg" href="/schedules/missed-and-overlap">
+    What happens and how to plan for it.
+  </Card>
+  <Card title="When a run fails" icon="/icons/monitor.svg" href="/schedules/failures">
+    See it, hear about it, try again.
+  </Card>
+  <Card title="Runs" icon="/icons/monitor.svg" href="/monitor/runs">
+    See what each night did.
+  </Card>
+</CardGroup>

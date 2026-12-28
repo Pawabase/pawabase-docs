@@ -1,0 +1,1025 @@
+---
+title: "Django"
+description: "Pawabase inside a Django project."
+---
+
+A Django project can use Pawabase beside its own database, or in place of parts of it. Three ways are common:
+
+| You have | Pawabase does | Read |
+| --- | --- | --- |
+| A Django site with pages | Sign-in, data, files | [Pages with a session](#sign-in-on-your-own-pages) |
+| A Django API behind an app | The app signs in with Pawabase, Django checks who it is | [An API with tokens](#an-api-behind-an-app) |
+| Jobs and admin commands | Rows, files and messages, with full power | [Commands](#commands-and-jobs) |
+
+Your models, migrations and the Django admin stay what they are. Pawabase tables are not Django models. You read and write them through the client, and their rules hold wherever the question comes from.
+
+## Set up
+
+```bash
+pip install pawabase
+```
+
+It needs Python 3.11 or later.
+
+```bash .env
+PAWABASE_URL=http://localhost:8000
+PAWABASE_KEY=pb_pk_…
+PAWABASE_SECRET_KEY=pb_sk_…
+```
+
+```python shop/settings.py
+import os
+
+PAWABASE_URL = os.environ["PAWABASE_URL"].rstrip("/")
+PAWABASE_KEY = os.environ["PAWABASE_KEY"]
+PAWABASE_SECRET_KEY = os.environ["PAWABASE_SECRET_KEY"]
+PAWABASE_PROJECT = "my-shop"
+```
+
+Two clients for the whole process, made when they are first needed:
+
+```python shop/clients.py
+from functools import cache
+
+from django.conf import settings
+from pawabase import Pawabase
+
+
+def _client(key: str) -> Pawabase:
+    return Pawabase(settings.PAWABASE_URL, key, project=settings.PAWABASE_PROJECT, timeout=15)
+
+
+@cache
+def pawabase() -> Pawabase:
+    """Publishable key: the rules decide."""
+    return _client(settings.PAWABASE_KEY)
+
+
+@cache
+def admin() -> Pawabase:
+    """Secret key: no rule applies."""
+    return _client(settings.PAWABASE_SECRET_KEY)
+```
+
+They are functions, so nothing is opened while Django starts, and each process of your web server gets connections of its own. Do not call the file `pawabase.py`: Python would import it in place of the package.
+
+## The first page
+
+```python shop/views.py
+from django.shortcuts import render
+
+from .clients import pawabase
+
+
+def products(request):
+    page = pawabase().from_("products").eq("in_stock", True).order("name").execute()
+    return render(request, "products.html", {"products": page.data})
+```
+
+```python shop/urls.py
+from django.urls import path
+
+from . import views
+
+urlpatterns = [path("products/", views.products, name="products")]
+```
+
+```html templates/products.html
+<ul>
+  {% for product in products %}
+    <li>{{ product.name }}</li>
+  {% empty %}
+    <li>Nothing here yet.</li>
+  {% endfor %}
+</ul>
+```
+
+```bash
+python manage.py runserver 4000
+```
+
+Rows are plain dictionaries, and a template reads `product.name` from one as it does from a model. Port 4000, because Pawabase is on 8000 on your own machine.
+
+### In Studio
+
+<Steps>
+  <Step title="Copy the address and the publishable key">
+    Press **Connect** at the top. Both are there.
+  </Step>
+  <Step title="Make a secret key for this site">
+    Under **Settings**, make a key of the kind **secret**. You see it once.
+  </Step>
+  <Step title="Let people read products">
+    Under **Database**, open the access settings of `products` and allow reading. A new table is closed.
+  </Step>
+  <Step title="Allow the way back">
+    In the sign-in settings, add `http://localhost:4000/auth/callback/` to the addresses people may return to. You need it for Google and the others.
+  </Step>
+</Steps>
+
+## Sign in on your own pages
+
+Django keeps the Pawabase session inside its own session. The browser holds only Django's cookie, so no token can be read by a script in the page.
+
+Use sessions that are stored on the server: the database, the cache or files. With `signed_cookies`, the tokens would travel in the cookie, where they can be read.
+
+### Keep the session and renew it
+
+```python shop/session.py
+import time
+
+from pawabase import PawabaseError, Session
+
+from .clients import pawabase
+
+KEY = "pawabase"
+
+
+def keep(request, session: Session) -> None:
+    request.session.cycle_key()  # a new id after signing in
+    request.session[KEY] = session.to_dict()
+
+
+def forget(request) -> None:
+    request.session.flush()
+
+
+def token(request) -> str | None:
+    """A token that is still good, renewed when it is about to run out."""
+    kept = request.session.get(KEY)
+    if not kept:
+        return None
+    if kept["expires_at"] - 60 > time.time():
+        return kept["access_token"]
+
+    try:
+        fresh = pawabase().request("POST", "/auth/v1/token", json={
+            "grant_type": "refresh_token",
+            "refresh_token": kept["refresh_token"],
+        })
+    except PawabaseError as error:
+        if error.status_code in (400, 401):  # the session has ended
+            del request.session[KEY]
+            return None
+        raise
+    request.session[KEY] = Session.of(fresh, Session.from_dict(kept)).to_dict()
+    return fresh["access_token"]
+```
+
+Two requests of the same person may renew at the same moment. You need no lock: a refresh token used again within ten seconds gives the same next one.
+
+### Put the person on every request
+
+```python shop/middleware.py
+from django.utils.functional import SimpleLazyObject
+
+from . import session
+from .clients import pawabase
+
+
+class PawabaseMiddleware:
+    """request.person is who is signed in, or None. request.mine asks as them."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        kept = request.session.get(session.KEY)
+        request.person = kept["user"] if kept else None
+        request.mine = SimpleLazyObject(lambda: self.client(request))
+        return self.get_response(request)
+
+    @staticmethod
+    def client(request):
+        token = session.token(request)
+        return pawabase().as_user(token) if token else pawabase()
+```
+
+```python shop/settings.py
+MIDDLEWARE = [
+    # …
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    # …
+    "shop.middleware.PawabaseMiddleware",  # anywhere after the session
+]
+```
+
+`SimpleLazyObject` waits until a view uses `request.mine`. A page that does not ask Pawabase costs nothing and renews nothing.
+
+`request.person` is what was known when the session was last renewed. For something that must be right this second, ask with `request.mine.auth.get_user()`.
+
+<Warning>Start from `pawabase()`, never from `admin()`. With the secret key and no token, everyone who is signed out would see everything.</Warning>
+
+### Forms to sign in and up
+
+```python shop/forms.py
+from django import forms
+
+
+class SignInForm(forms.Form):
+    email = forms.EmailField()
+    password = forms.CharField(widget=forms.PasswordInput)
+
+
+class SignUpForm(SignInForm):
+    name = forms.CharField(max_length=100)
+
+
+class CodeForm(forms.Form):
+    code = forms.CharField(max_length=20)
+```
+
+```python shop/auth_views.py
+from django.conf import settings
+from django.shortcuts import redirect, render, resolve_url
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_POST
+from pawabase import PawabaseError
+
+from . import session
+from .clients import pawabase
+from .forms import CodeForm, SignInForm, SignUpForm
+
+
+def after(request):
+    """Where they wanted to go, if that is a page of ours."""
+    wanted = request.POST.get("next") or request.GET.get("next") or ""
+    safe = url_has_allowed_host_and_scheme(wanted, {request.get_host()}, request.is_secure())
+    return wanted if safe else resolve_url("orders")
+
+
+def sign_in(request):
+    form = SignInForm(request.POST or None)
+    if form.is_valid():
+        try:
+            once = pawabase().as_user(None)  # a view for this request only
+            answer = once.auth.sign_in_with_password(**form.cleaned_data)
+        except PawabaseError as error:
+            form.add_error(None, error.message)
+        else:
+            if answer.status == "mfa_required":
+                request.session["mfa"] = answer.mfa_token
+                return redirect("second_step")
+            session.keep(request, answer.session)
+            return redirect(after(request))
+    return render(request, "sign_in.html", {"form": form, "next": request.GET.get("next", "")})
+
+
+def second_step(request):
+    form = CodeForm(request.POST or None)
+    if "mfa" not in request.session:
+        return redirect("sign_in")
+    if form.is_valid():
+        try:
+            kept = pawabase().as_user(None).auth.verify_mfa(
+                mfa_token=request.session["mfa"], code=form.cleaned_data["code"]
+            )
+        except PawabaseError as error:
+            form.add_error("code", error.message)
+        else:
+            del request.session["mfa"]
+            session.keep(request, kept)
+            return redirect("orders")
+    return render(request, "second_step.html", {"form": form})
+
+
+def sign_up(request):
+    form = SignUpForm(request.POST or None)
+    if form.is_valid():
+        try:
+            answer = pawabase().as_user(None).auth.sign_up(
+                **form.cleaned_data, redirect_to=request.build_absolute_uri(resolve_url("sign_in"))
+            )
+        except PawabaseError as error:
+            form.add_error(None, error.message)
+        else:
+            if answer.verification_required:
+                return render(request, "check_your_mail.html", {"email": form.cleaned_data["email"]})
+            session.keep(request, answer.session)
+            return redirect("orders")
+    return render(request, "sign_up.html", {"form": form})
+
+
+@require_POST
+def sign_out(request):
+    try:
+        if request.person:
+            request.mine.request("POST", "/auth/v1/logout", json={"scope": "local"})
+    except PawabaseError:
+        pass  # it had ended already
+    session.forget(request)
+    return redirect("products")
+```
+
+```html templates/sign_in.html
+<form method="post">
+  {% csrf_token %}
+  {{ form.as_p }}
+  <input type="hidden" name="next" value="{{ next }}">
+  <button>Sign in</button>
+</form>
+```
+
+`as_user(None)` gives a view with a session of its own. Never sign in on `pawabase()` directly: the whole process shares that client, and everyone would become that person.
+
+### Pages for people who are signed in
+
+Django's `login_required` looks at Django's own users. This one looks at `request.person`:
+
+```python shop/access.py
+from functools import wraps
+from urllib.parse import urlencode
+
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import redirect, resolve_url
+
+
+def signed_in(view=None, *, role: str | None = None):
+    def wrap(view):
+        @wraps(view)
+        def checked(request, *args, **kwargs):
+            if request.person is None:
+                there = urlencode({"next": request.get_full_path()})
+                return redirect(f"{resolve_url('sign_in')}?{there}")
+            if role and role not in request.person.get("roles", []):
+                raise PermissionDenied
+            return view(request, *args, **kwargs)
+
+        return checked
+
+    return wrap(view) if view else wrap
+```
+
+```python shop/views.py
+from .access import signed_in
+
+
+@signed_in
+def orders(request):
+    page = request.mine.from_("orders").expand("product").order("created_at", "desc").execute()
+    return render(request, "orders.html", {"orders": page.data})
+
+
+@signed_in(role="staff")
+def office(request):
+    ...
+```
+
+There is no filter for the person. The rule on `orders` leaves out what they may not see.
+
+### Google and others
+
+Send people off with a secret of your own in the session, and trade the code when they come back:
+
+```python shop/auth_views.py
+import base64
+import hashlib
+import secrets
+
+
+def social(request, provider):
+    verifier = secrets.token_urlsafe(32)
+    request.session["verifier"] = verifier
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=")
+    return redirect(pawabase().auth.oauth_url(
+        provider,
+        redirect_to=request.build_absolute_uri(resolve_url("callback")),
+        extra={"code_challenge": challenge.decode(), "code_challenge_method": "S256"},
+    ))
+
+
+def callback(request):
+    code, verifier = request.GET.get("code"), request.session.pop("verifier", None)
+    if not code or not verifier:
+        return redirect("sign_in")
+    try:
+        kept = pawabase().as_user(None).auth.exchange_code(code, code_verifier=verifier)
+    except PawabaseError:
+        return redirect("sign_in")
+    session.keep(request, kept)
+    return redirect("orders")
+```
+
+```python shop/urls.py
+from . import auth_views
+
+urlpatterns += [
+    path("sign-in/", auth_views.sign_in, name="sign_in"),
+    path("sign-in/code/", auth_views.second_step, name="second_step"),
+    path("sign-up/", auth_views.sign_up, name="sign_up"),
+    path("sign-out/", auth_views.sign_out, name="sign_out"),
+    path("auth/callback/", auth_views.callback, name="callback"),
+    path("auth/<slug:provider>/", auth_views.social, name="social"),
+    path("orders/", views.orders, name="orders"),
+]
+```
+
+The code works once, for one minute. See [Google, GitHub and others](/auth/social) for the setup.
+
+## An API behind an app
+
+Here a phone or a browser app signs in with Pawabase and sends its token to Django. Nothing is kept in a session:
+
+```python shop/api.py
+from functools import wraps
+
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+
+from .clients import pawabase
+
+
+def as_person(view):
+    @csrf_exempt  # there is no cookie, so nothing another site could misuse
+    @wraps(view)
+    def checked(request, *args, **kwargs):
+        kind, _, token = request.headers.get("authorization", "").partition(" ")
+        if kind.lower() != "bearer" or not token:
+            return JsonResponse({"error": "not_signed_in", "message": "Sign in first."}, status=401)
+        request.mine = pawabase().as_user(token)
+        return view(request, *args, **kwargs)
+
+    return checked
+
+
+@as_person
+def my_orders(request):
+    page = request.mine.from_("orders").order("created_at", "desc").execute()
+    return JsonResponse({"data": page.data})
+```
+
+How the app calls it:
+
+<CodeGroup>
+```js JavaScript
+const token = await pawabase.auth.getAccessToken(); // renewed first when needed
+
+const answer = await fetch("https://my-shop.com/api/orders/", {
+  headers: { authorization: `Bearer ${token}` },
+});
+```
+
+```python Python
+import httpx
+
+answer = httpx.get(
+    "https://my-shop.com/api/orders/",
+    headers={"authorization": f"Bearer {pawabase.auth.access_token}"},
+)
+```
+
+```bash HTTP
+curl https://my-shop.com/api/orders/ -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+### With Django REST framework
+
+An authentication class puts the person on `request.user` and the client on `request.auth`:
+
+```python shop/authentication.py
+from types import SimpleNamespace
+
+from pawabase import PawabaseError
+from rest_framework.authentication import BaseAuthentication, get_authorization_header
+from rest_framework.exceptions import AuthenticationFailed
+
+from .clients import pawabase
+
+
+class PawabaseAuthentication(BaseAuthentication):
+    def authenticate(self, request):
+        kind, _, token = get_authorization_header(request).decode("latin-1").partition(" ")
+        if kind.lower() != "bearer" or not token:
+            return None
+        mine = pawabase().as_user(token)
+        try:
+            person = mine.auth.get_user()
+        except PawabaseError as error:
+            if error.status_code == 401:
+                raise AuthenticationFailed(error.message) from error
+            raise
+        return SimpleNamespace(is_authenticated=True, pk=person["id"], **person), mine
+
+    def authenticate_header(self, request):
+        return "Bearer"
+```
+
+```python
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+
+class Orders(APIView):
+    authentication_classes = [PawabaseAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(request.auth.from_("orders").order("created_at", "desc").execute().data)
+```
+
+`IsAuthenticated` comes from `rest_framework.permissions`.
+
+### Without a request for each check
+
+The token is signed. `pip install "pyjwt[crypto]"`, and check it yourself:
+
+```python shop/tokens.py
+from functools import cache
+
+import jwt
+from django.conf import settings
+
+
+@cache
+def keys() -> jwt.PyJWKClient:
+    return jwt.PyJWKClient(f"{settings.PAWABASE_URL}/auth/v1/token-keys/jwks")
+
+
+def claims(token: str) -> dict:
+    """Who it is. Raises jwt.PyJWTError when the token is false or too old."""
+    key = keys().get_signing_key_from_jwt(token).key
+    return jwt.decode(
+        token, key, algorithms=["EdDSA"], audience="pawabase", issuer=settings.PAWABASE_URL
+    )
+```
+
+`sub` is the person's id, and `roles` is what they have. The issuer has to be exactly the project's `PUBLIC_URL`. A token stays good until it runs out, even if the person has just signed out. More under [Check who is asking](/auth/server).
+
+## Errors in one place
+
+```python shop/middleware.py
+from django.http import JsonResponse
+from django.shortcuts import redirect, render
+from pawabase import PawabaseError
+
+
+class PawabaseErrors:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+    def process_exception(self, request, error):
+        if not isinstance(error, PawabaseError):
+            return None
+        status = error.status_code if 400 <= error.status_code < 500 else 502
+        if request.path.startswith("/api/"):
+            return JsonResponse({"error": error.code, "message": error.message}, status=status)
+        if status == 401:
+            return redirect("sign_in")
+        return render(request, "problem.html", {"message": error.message}, status=status)
+```
+
+Add it to `MIDDLEWARE` as well. `status_code` is `0` when there was no answer at all. Put `error.request_id` in your log: it finds the request in [Logs](/monitor/overview).
+
+## Lists, forms and files
+
+### A list with pages
+
+```python shop/views.py
+def catalogue(request):
+    number = max(1, int(request.GET["page"])) if request.GET.get("page", "").isdigit() else 1
+    words = request.GET.get("q", "").strip()
+
+    question = pawabase().from_("products").query().order("name")
+    if words:
+        question = question.search(words)
+    page = question.per_page(20).page(number).with_total().execute()
+
+    return render(request, "catalogue.html", {
+        "products": page.data,
+        "total": page.total,
+        "words": words,
+        "back": number - 1,
+        "next": number + 1 if page.has_next else None,
+    })
+```
+
+```html templates/catalogue.html
+<form><input type="search" name="q" value="{{ words }}"><button>Search</button></form>
+<p>{{ total }} products</p>
+<ul>{% for product in products %}<li>{{ product.name }}</li>{% endfor %}</ul>
+{% if back %}<a href="?q={{ words|urlencode }}&page={{ back }}">Back</a>{% endif %}
+{% if next %}<a href="?q={{ words|urlencode }}&page={{ next }}">Next</a>{% endif %}
+```
+
+Django's `Paginator` is not needed. It would want all rows first.
+
+Dates arrive as text. To use Django's date filters, turn them into real ones:
+
+```python
+from django.utils.dateparse import parse_datetime
+
+for order in page.data:
+    order["created_at"] = parse_datetime(order["created_at"])
+```
+
+### A form that saves a row
+
+Django checks the form. Pawabase checks again with the table's own rules, and its answer goes back to the form:
+
+```python shop/views.py
+from django import forms
+from django.http import Http404
+from pawabase import ConflictError, ValidationError
+
+
+class ProductForm(forms.Form):
+    sku = forms.SlugField()
+    name = forms.CharField(max_length=200)
+    price = forms.IntegerField(min_value=0)
+    in_stock = forms.BooleanField(required=False)
+
+
+@signed_in(role="staff")
+def edit_product(request, product_id):
+    products = request.mine.from_("products")
+    product = products.maybe_get(product_id)
+    if product is None:
+        raise Http404
+
+    form = ProductForm(request.POST or None, initial=product)
+    if form.is_valid():
+        try:
+            products.update(product_id, **{name: form.cleaned_data[name] for name in form.changed_data})
+            return redirect("products")
+        except ConflictError:
+            form.add_error("sku", "Another product has this number.")
+        except ValidationError as error:
+            form.add_error(None, error.message)
+    return render(request, "product_form.html", {"form": form})
+```
+
+`changed_data` sends only what was changed, so two people who edit different fields do not undo each other's work.
+
+`cleaned_data` can hold a `date` or a `Decimal`. Turn those into text with `str(…)` before you send them.
+
+### Files
+
+```python shop/views.py
+from uuid import uuid4
+
+from django.core.exceptions import BadRequest
+
+
+@signed_in
+def add_receipt(request, order_id):
+    file = request.FILES.get("receipt")
+    if file is None or file.content_type != "application/pdf" or file.size > 5_000_000:
+        raise BadRequest("Send a PDF of at most 5 MB.")
+
+    key = f"{request.person['id']}/{uuid4()}.pdf"
+    request.mine.storage.from_("receipts").upload(key, file.read(), content_type="application/pdf")
+    request.mine.from_("orders").update(order_id, receipt=key)
+    return redirect("orders")
+
+
+@signed_in
+def open_receipt(request, order_id):
+    order = request.mine.from_("orders").get(order_id)
+    link = request.mine.storage.from_("receipts").create_signed_url(order["receipt"], expires_in=60)
+    return redirect(link["url"])
+```
+
+Pictures in a public bucket need no view. A template tag makes the address, in the size you want:
+
+```python shop/templatetags/photos.py
+from django import template
+
+from shop.clients import pawabase
+
+register = template.Library()
+
+
+@register.simple_tag
+def photo(key, width=600):
+    return pawabase().storage.from_("photos").transform_url(key, width=width, format="auto")
+```
+
+```html
+{% load photos %}
+<img src="{% photo product.photo 300 %}" alt="{{ product.name }}">
+```
+
+## Commands and jobs
+
+With `admin()`, a command has full power:
+
+```python shop/management/commands/import_products.py
+import csv
+
+from django.core.management.base import BaseCommand
+from shop.clients import admin
+
+
+class Command(BaseCommand):
+    help = "Bring in products from a CSV file."
+
+    def add_arguments(self, parser):
+        parser.add_argument("file")
+
+    def handle(self, file, **options):
+        with open(file, newline="", encoding="utf-8") as opened:
+            rows = [
+                {"sku": row["sku"], "name": row["name"], "price": int(row["price"])}
+                for row in csv.DictReader(opened)
+            ]
+        for start in range(0, len(rows), 1000):
+            admin().request(
+                "POST", "/rest/v1/products",
+                json=rows[start : start + 1000], params={"on_conflict": "sku"},
+            )
+        self.stdout.write(self.style.SUCCESS(f"{len(rows)} products"))
+```
+
+```bash
+python manage.py import_products products.csv
+```
+
+`on_conflict` changes the row that has the same `sku`, so you can run it again.
+
+The same three things that jobs do most often, with each client:
+
+<CodeGroup>
+```js JavaScript
+for await (const order of admin.from("orders").eq("status", "new")) await handle(order);
+await admin.functions.queue("send-receipt", { order_id: id });
+await admin.realtime.publish("shop:news", "open", { until: "18:00" });
+```
+
+```python Python
+for order in admin().from_("orders").query().eq("status", "new").iterate():
+    handle_order(order)
+admin().functions.queue("send-receipt", {"order_id": order_id})
+admin().realtime.publish("shop:news", "open", {"until": "18:00"})
+```
+
+```bash HTTP
+curl -g "$PAWABASE_URL/rest/v1/orders?filter[status]=eq.new&per_page=200" -H "apikey: $PAWABASE_SECRET_KEY"
+
+curl -X POST "$PAWABASE_URL/functions/v1/send-receipt?queue=1" \
+  -H "apikey: $PAWABASE_SECRET_KEY" -H "content-type: application/json" -d '{ "order_id": "…" }'
+
+curl -X POST "$PAWABASE_URL/realtime/v1/publish" \
+  -H "apikey: $PAWABASE_SECRET_KEY" -H "content-type: application/json" \
+  -d '{ "channel": "shop:news", "event": "open", "payload": { "until": "18:00" } }'
+```
+</CodeGroup>
+
+A job in Celery uses the clients in the same way. You may not need Celery for work that lives in Pawabase: a [function](/queues/overview) can be queued and is tried again when it fails.
+
+## Hear about changes
+
+A [webhook](/webhooks/send) tells Django that a row changed or somebody signed up. Check the signature first:
+
+```python shop/hooks.py
+import base64
+import hashlib
+import hmac
+import json
+import time
+
+from django.conf import settings
+from django.core.cache import cache
+from django.http import HttpResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+
+
+def is_real(request) -> bool:
+    call = request.headers.get("webhook-id", "")
+    sent_at = request.headers.get("webhook-timestamp", "")
+    if not sent_at.isdigit() or abs(time.time() - int(sent_at)) > 300:
+        return False
+    secret = base64.b64decode(settings.PAWABASE_WEBHOOK_SECRET.removeprefix("whsec_"))
+    mine = hmac.new(secret, f"{call}.{sent_at}.".encode() + request.body, hashlib.sha256).digest()
+    expected = b"v1," + base64.b64encode(mine)
+    given = request.headers.get("webhook-signature", "").split(" ")
+    return any(hmac.compare_digest(expected, one.encode()) for one in given)
+
+
+@csrf_exempt
+@require_POST
+def pawabase_hook(request):
+    if not is_real(request):
+        return HttpResponse(status=401)
+    if cache.add(f"hook:{request.headers['webhook-id']}", True, 86_400):  # False: seen before
+        happened = json.loads(request.body)
+        cache.delete("catalogue")
+        print("New:", happened)
+    return HttpResponse(status=204)
+```
+
+Add `PAWABASE_WEBHOOK_SECRET` to your settings. The same call can come twice, and `cache.add` lets it through once. That needs a cache all your processes share, such as Redis or the database.
+
+## Link to your own models
+
+If you keep some data in Django, store the person's id. It does not change, and an email address can:
+
+```python shop/models.py
+from django.db import models
+
+
+class Preference(models.Model):
+    person_id = models.UUIDField(unique=True)
+    newsletter = models.BooleanField(default=False)
+```
+
+```python
+mine, _ = Preference.objects.get_or_create(person_id=request.person["id"])
+```
+
+There is no foreign key between the two databases, and no change that spans both. Decide for each thing where it lives, and keep it in one place.
+
+Leave `django.contrib.auth` in for the Django admin. Its users are the few people who run the site, and they are separate from the people in Pawabase.
+
+## Async views
+
+`AsyncPawabase` has the same methods with `await`:
+
+```python
+import asyncio
+
+from django.conf import settings
+from django.http import JsonResponse
+from pawabase import AsyncPawabase
+
+
+async def overview(request):
+    async with AsyncPawabase(
+        settings.PAWABASE_URL, settings.PAWABASE_KEY, project=settings.PAWABASE_PROJECT
+    ) as client:
+        products, news = await asyncio.gather(
+            client.from_("products").order("created_at", "desc").per_page(5).execute(),
+            client.from_("news").order("created_at", "desc").per_page(3).execute(),
+        )
+    return JsonResponse({"products": products.data, "news": news.data})
+```
+
+It is worth it when a view asks several things at once. Making the client inside the view keeps it in the right event loop.
+
+## Test your views
+
+```python shop/tests.py
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+
+
+class ProductsTest(SimpleTestCase):
+    @patch("shop.views.pawabase")
+    def test_shows_names(self, pawabase):
+        question = pawabase.return_value.from_.return_value.eq.return_value.order.return_value
+        question.execute.return_value = SimpleNamespace(data=[{"name": "Leather bag"}])
+
+        with self.settings(SESSION_ENGINE="django.contrib.sessions.backends.cache"):
+            self.assertContains(self.client.get("/products/"), "Leather bag")
+```
+
+Such a test says nothing about your rules. Try those in [Studio](/rules/try).
+
+## A full example
+
+A page where people see their orders, place one and cancel one. It uses the session, the middleware and `signed_in` from above.
+
+```python shop/orders.py
+from django import forms
+from django.contrib import messages
+from django.shortcuts import redirect, render
+from django.views.decorators.http import require_POST
+from pawabase import PawabaseError
+
+from .access import signed_in
+
+
+class OrderForm(forms.Form):
+    product_id = forms.ChoiceField(label="Product")
+    quantity = forms.IntegerField(min_value=1, max_value=20, initial=1)
+
+    def __init__(self, *args, products, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["product_id"].choices = [(product["id"], product["name"]) for product in products]
+
+
+@signed_in
+def orders(request):
+    mine = request.mine
+    products = mine.from_("products").eq("in_stock", True).select("id", "name").order("name").per_page(200).execute()
+
+    form = OrderForm(request.POST or None, products=products.data)
+    if form.is_valid():
+        try:
+            mine.from_("orders").create(**form.cleaned_data)
+        except PawabaseError as error:
+            form.add_error(None, error.message)
+        else:
+            messages.success(request, "Ordered.")
+            return redirect("orders")
+
+    placed = mine.from_("orders").expand("product").order("created_at", "desc").per_page(50).execute()
+    return render(request, "orders.html", {"form": form, "orders": placed.data})
+
+
+@signed_in
+@require_POST
+def cancel(request, order_id):
+    try:
+        request.mine.from_("orders").update(order_id, status="cancelled")
+        messages.success(request, "Cancelled.")
+    except PawabaseError as error:
+        messages.error(request, error.message)
+    return redirect("orders")
+```
+
+```html templates/orders.html
+<h1>Hello {{ request.person.name|default:request.person.email }}</h1>
+{% for message in messages %}<p role="status">{{ message }}</p>{% endfor %}
+
+<form method="post">{% csrf_token %}{{ form.as_p }}<button>Order</button></form>
+
+<table>
+  {% for order in orders %}
+    <tr>
+      <td>{{ order.quantity }} × {{ order.product.name }}</td>
+      <td>{{ order.status }}</td>
+      <td>
+        {% if order.status == "new" %}
+          <form method="post" action="{% url 'cancel' order.id %}">
+            {% csrf_token %}<button>Cancel</button>
+          </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% empty %}
+    <tr><td>No orders yet.</td></tr>
+  {% endfor %}
+</table>
+
+<form method="post" action="{% url 'sign_out' %}">{% csrf_token %}<button>Sign out</button></form>
+```
+
+```python shop/urls.py
+from . import orders
+
+urlpatterns += [
+    path("orders/", orders.orders, name="orders"),
+    path("orders/<uuid:order_id>/cancel/", orders.cancel, name="cancel"),
+]
+```
+
+Take out the shorter `orders` from before. The rules do the rest: `owner` on reading, creating and changing `orders`. If someone puts another person's order in the address of `cancel`, Pawabase refuses, and the message says so.
+
+## Limits
+
+| | |
+| --- | --- |
+| Rows in one answer | 200. `iterate()` goes through all of them |
+| Rows in one list you save | 1,000 |
+| A token | Ten minutes, renewed for you by `session.token` |
+| How long a person stays signed in | 30 days, unless you [change it](/auth/emails). Set `SESSION_COOKIE_AGE` to match |
+| Django's `transaction.atomic` | Does not cover Pawabase. Use a [batch](/database/bulk) there |
+| The Django admin and model forms | Only for Django models. Use [Studio](/start/studio) for Pawabase tables |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="KeyError: 'PAWABASE_URL'">
+    Django does not read `.env` by itself. Load it in your terminal with `set -a; source .env; set +a`, or use a package such as `django-environ`.
+  </Accordion>
+  <Accordion title="'WSGIRequest' object has no attribute 'person'">
+    `PawabaseMiddleware` is not in `MIDDLEWARE`, or stands before the session's.
+  </Accordion>
+  <Accordion title="People are signed out after ten minutes">
+    The renewed tokens are not saved. Use `session.token(request)` and not the kept `access_token`, and check that your sessions are stored somewhere all processes can read.
+  </Accordion>
+  <Accordion title="refresh_token_reused">
+    An old refresh token came back later than ten seconds after its first use. Often a restored copy of the session table, or a cache for sessions in each process. That session has ended, and the person signs in again.
+  </Accordion>
+  <Accordion title="Someone sees another person's name">
+    Somebody was signed in on the shared client. Use `pawabase().as_user(None)` for signing in, every time. Also check that no private page is kept in a cache.
+  </Accordion>
+  <Accordion title="redirect_not_allowed">
+    Add the full address of your callback in the sign-in settings, with the slash at the end. Behind a proxy, set `SECURE_PROXY_SSL_HEADER`, or `build_absolute_uri` says `http`.
+  </Accordion>
+  <Accordion title="403 CSRF verification failed on the webhook">
+    The view needs `@csrf_exempt`. The signature protects it.
+  </Accordion>
+  <Accordion title="Object of type date is not JSON serializable">
+    Turn dates, decimals and ids into text with `str(…)` before you save a row.
+  </Accordion>
+  <Accordion title="A list is empty for one person and full for another">
+    That is what the rule says. [Try it](/rules/try) as that person.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="The Python client" icon="/icons/apps.svg" href="/connect/python">Every method, and errors.</Card>
+  <Card title="Sessions and tokens" icon="/icons/sign-in.svg" href="/auth/sessions">How long people stay signed in.</Card>
+  <Card title="Rules" icon="/icons/rules.svg" href="/rules/overview">Say once who may do what.</Card>
+  <Card title="FastAPI" icon="/icons/server.svg" href="/connect/fastapi">For an API without pages.</Card>
+</CardGroup>

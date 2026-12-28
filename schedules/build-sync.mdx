@@ -1,0 +1,238 @@
+---
+title: "Tutorial: sync with another service"
+description: "Fetch what changed since last time."
+---
+
+A shop keeps its products in an accounting service and wants them in its own app, up to date. Fetching everything every time is slow and uses up the other service's limits. The way is to remember where you stopped, and ask only for what changed since.
+
+You will build that: a table for the products, one row that holds the bookmark, a function that fetches pages and upserts them, a schedule every 15 minutes, and a way to start over when needed.
+
+The other service here is imagined. Its address answers like this, and yours will differ only in names:
+
+```json GET https://accounting.example.com/api/products?updated_after=2026-12-01T00:00:00Z&page=1
+{
+  "items": [
+    { "id": "P-100", "name": "Beans 1kg", "price": 14.5, "updated_at": "2026-12-02T10:00:00Z", "deleted": false }
+  ],
+  "next_page": null
+}
+```
+
+## 1. The tables
+
+<Steps>
+  <Step title="products">
+    **Database** → **Create table** `products`: `ext_id` (**Text (short)**, required, unique), `name` (**Text (short)**, required), `price` (**Number**), `removed` (**Yes / no**, default false), `changed_at` (**Date & time**).
+  </Step>
+  <Step title="sync_state">
+    Create `sync_state`: `name` (**Text (short)**, required, unique), `bookmark` (**Text (short)**), `ok_at` (**Date & time**), `failed` (**Text (long)**).
+  </Step>
+  <Step title="The first row">
+    In `sync_state` → **Data** → **Add row**: `name` = `products`, leave the rest empty.
+  </Step>
+</Steps>
+
+Choose **Private: secret keys and Studio only** for both.
+
+## 2. The key of the other service
+
+**Functions** → **Variables** → **New variable**: name `ACCOUNTING_TOKEN`, value the token they gave you. Also `ACCOUNTING_URL`. Never write a token in the code.
+
+## 3. The function
+
+**New function** `sync-products`.
+
+```ts sync-products.ts
+const PAGES = 10;   // at most this many pages for one run
+
+export default async (req, ctx) => {
+  const [state] = await ctx.sql`
+    select bookmark from sync_state where name = 'products'`;
+  const since = state?.bookmark ?? "1970-01-01T00:00:00Z";
+
+  let page = 1;
+  let newest = since;
+  let count = 0;
+  let more = false;
+
+  try {
+    for (let i = 0; i < PAGES; i++) {
+      const url = new URL(`${ctx.env.ACCOUNTING_URL}/api/products`);
+      url.searchParams.set("updated_after", since);
+      url.searchParams.set("page", String(page));
+
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${ctx.env.ACCOUNTING_TOKEN}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.status === 429) { more = true; break; }          // asked to slow down
+      if (!res.ok) throw new Error(`they answered ${res.status}`);
+      const body = await res.json();
+
+      for (const p of body.items) {
+        await ctx.sql`
+          insert into products (id, ext_id, name, price, removed, changed_at)
+          values (gen_random_uuid()::text, ${p.id}, ${p.name}, ${p.price},
+                  ${p.deleted}, ${p.updated_at}::timestamptz)
+          on conflict (ext_id) do update set
+            name = excluded.name,
+            price = excluded.price,
+            removed = excluded.removed,
+            changed_at = excluded.changed_at
+          where products.changed_at is null or products.changed_at <= excluded.changed_at`;
+        count++;
+        if (p.updated_at > newest) newest = p.updated_at;
+      }
+
+      if (!body.next_page) break;
+      page = body.next_page;
+      if (i === PAGES - 1) more = true;
+    }
+
+    if (!more) {
+      await ctx.sql`
+        update sync_state set bookmark = ${newest}, ok_at = now(), failed = null
+        where name = 'products'`;
+    }
+    return { count, more };
+  } catch (error) {
+    await ctx.sql`
+      update sync_state set failed = ${String(error.message ?? error)}
+      where name = 'products'`;
+    throw error;
+  }
+};
+```
+
+Turn on **SQL** and **Deploy**.
+
+### Why it is built like this
+
+| Choice | Reason |
+| --- | --- |
+| Bookmark from their `updated_at` | Their clock, not ours, decides what is new |
+| Upsert on `ext_id` | Reading an item twice does no harm |
+| `changed_at <=` | A late, older page cannot undo a newer change |
+| Bookmark saved only when all pages are read | A crash repeats work, never loses it |
+| `removed` column, not delete | A product used on old orders stays |
+| 429 stops early | Respect their limit |
+
+If pages can be large, the bookmark does not move until the last page, so a run that ends early reads from the same place again. With many changes, raise `PAGES`, or run more often.
+
+## 4. Try it
+
+While you have no real service, point `ACCOUNTING_URL` at a small stand-in you write as a second function, or use the Body to check the code path with their sandbox. Run **Run** on `sync-products`, and check **Database** → `products`.
+
+Run it again. The count should be small or zero, and no row is doubled.
+
+## 5. The schedule
+
+**Triggers** → **New trigger** → **By the clock** → **Every few minutes** → `15`.
+
+If the other service allows 1,000 requests a day, `15` minutes is 96 runs, well inside. Count the pages too.
+
+## 6. Start over
+
+Sometimes you must fetch all again: a field was added, or rows look wrong. Empty the bookmark:
+
+```sql
+update sync_state set bookmark = null where name = 'products';
+```
+
+Run it from **SQL editor** with **Allow writes**. The next runs walk through everything, `PAGES` at a time. Since pages are only saved when all are read, a very large first import needs a bigger `PAGES` or a bookmark per page. A safer version for a huge start keeps the page number too:
+
+```ts
+await ctx.sql`update sync_state set page = ${page} where name = 'products'`;
+```
+
+Add `page` (**Integer**) to the table, start from it, and set it back to empty when the last page is done.
+
+## 7. Both directions
+
+To send your changes to them too, turn on **Emit events** for your table and write an event function (see [events](/functions/events)). Mark rows you got from them, so your event does not send them straight back:
+
+```ts
+if (ctx.event.data.record.source === "accounting") return { skipped: true };
+```
+
+## Watch it
+
+Put a card on your own admin page from `sync_state`:
+
+<CodeGroup>
+```js JavaScript
+const state = await admin.from("sync_state").eq("name", "products").query().first();
+const stale = !state.ok_at || Date.now() - Date.parse(state.ok_at) > 3_600_000;
+```
+
+```python Python
+state = admin.from_("sync_state").eq("name", "products").execute().data[0]
+```
+</CodeGroup>
+
+"Last synced 8 minutes ago" tells people more than a green tick. If it is stale for an hour, show `failed`.
+
+## Delete what they delete
+
+Some services do not say when an item is gone. Then, once a night, fetch all ids and mark those that are missing:
+
+```ts
+const theirs = await allIds();   // your own helper that walks every page
+await ctx.sql`
+  update products set removed = true
+  where ext_id <> all(${theirs}) and not removed`;
+```
+
+Be careful: an empty answer from a broken service would mark everything removed. Refuse if the list is much shorter than the table:
+
+```ts
+const [{ n }] = await ctx.sql`select count(*)::int as n from products where not removed`;
+if (theirs.length < n * 0.5) throw new Error("their list looks too short, nothing changed");
+```
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Time for one run | 30 seconds |
+| Pages here | 10, about 1,000 items at 100 a page |
+| Outgoing calls | Set a timeout on each |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="401 from them">
+    **Why:** the token is wrong or expired.
+
+    **What to do:** replace it under **Variables**, then **Deploy**.
+  </Accordion>
+  <Accordion title="The bookmark never moves">
+    **Why:** there is always a next page, so `more` stays true.
+
+    **What to do:** raise `PAGES`, or keep the page number.
+  </Accordion>
+  <Accordion title="Items come again every run">
+    **Why:** their filter includes the item at the bookmark time.
+
+    **What to do:** that is harmless with upsert.
+  </Accordion>
+  <Accordion title="A price went back to an old one">
+    **Why:** no `changed_at` condition.
+
+    **What to do:** keep the `where` on the upsert.
+  </Accordion>
+  <Accordion title="429 again and again">
+    **Why:** you ask more than they allow.
+
+    **What to do:** run less often.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Call other services" icon="/icons/functions.svg" href="/functions/fetch">fetch, timeouts, retries.</Card>
+  <Card title="Secrets" icon="/icons/keys.svg" href="/functions/secrets">Keep tokens safe.</Card>
+  <Card title="Retries" icon="/icons/schedule.svg" href="/schedules/failures">When they are down.</Card>
+  <Card title="Events" icon="/icons/functions.svg" href="/functions/events">Send your changes to them.</Card>
+</CardGroup>

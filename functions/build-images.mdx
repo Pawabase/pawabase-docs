@@ -1,0 +1,804 @@
+---
+title: "Build: work on uploads"
+description: "Do something with every file that arrives."
+---
+
+A person drops a photo into a print shop. The shop needs to know, without waiting for them to fill a form, whether the file is a picture, whether it is large enough to print, and where the small copy lives. Rules on a bucket can say who may upload. They cannot read the bytes.
+
+This build is for **Lumen Prints**, a shop that prints photos people send. You write two functions:
+
+| Function | What it does | Started by |
+| --- | --- | --- |
+| `on-upload` | Reads a new file, writes a job, queues the rest | The event `file.created` |
+| `print-file` | Gives a signed link to one job | The app |
+
+At the end the app does this:
+
+<CodeGroup>
+```js JavaScript
+await pawabase.storage.from("originals").upload(`jobs/${file.name}`, file);
+
+const { data } = await pawabase.from("print_jobs").order("created_at", "desc").perPage(20);
+console.log(data[0]); // { id: "83dd18a4-…", status: "ready", width: 2400, height: 1600 }
+```
+
+```python Python
+pawabase.storage.from_("originals").upload(f"jobs/{name}", open(path, "rb"), content_type="image/jpeg")
+
+page = pawabase.from_("print_jobs").order("created_at", "desc").per_page(20).execute()
+print(page.data[0])  # {"id": "83dd18a4-…", "status": "ready", "width": 2400, "height": 1600}
+```
+
+```bash HTTP
+curl -X PUT "$PAWABASE_URL/storage/v1/object/originals/jobs/harbour.jpg" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: image/jpeg" --data-binary @harbour.jpg
+
+curl -g "$PAWABASE_URL/rest/v1/print_jobs?sort=-created_at&per_page=20" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+The person only uploads. The job, the size and the status appear a moment later.
+
+## Before you start
+
+You need a project, its two keys, and [mail set up](/mail/overview) if you want a notice when a job is ready. In the examples, `pawabase` is the client in the app with the publishable key, and `admin` is one on your own computer or server with the secret key.
+
+<CodeGroup>
+```js JavaScript
+import { createClient } from "@pawabase/client";
+
+const connection = { url: process.env.PAWABASE_URL, project: process.env.PAWABASE_PROJECT };
+
+export const pawabase = createClient({ ...connection, apiKey: process.env.PAWABASE_KEY });
+export const admin = createClient({ ...connection, apiKey: process.env.PAWABASE_SECRET_KEY });
+```
+
+```python Python
+import os
+from pawabase import Pawabase
+
+url, project = os.environ["PAWABASE_URL"], os.environ["PAWABASE_PROJECT"]
+
+pawabase = Pawabase(url, os.environ["PAWABASE_KEY"], project=project)
+admin = Pawabase(url, os.environ["PAWABASE_SECRET_KEY"], project=project)
+```
+
+```bash HTTP
+export PAWABASE_URL=https://api.example.com
+export PAWABASE_KEY=pb_pk_…
+export PAWABASE_SECRET_KEY=pb_sk_…
+```
+</CodeGroup>
+
+## 1. Make the bucket and the table
+
+One bucket holds the originals. One table holds what the shop knows about each file.
+
+<Steps>
+  <Step title="Make the bucket">
+    Open **Storage**, press **New bucket** and name it `it`.  Press **Create bucket**.
+  </Step>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `print_jobs`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `owner_id` (**Text (long)**, required), `key` (**Text (long)**, required, unique), `content_type` (**Text (long)**, required), `size` (**Integer**, required), `width` (**Integer**), `height` (**Integer**), `status` (**Text (long)**, required, default `new`), `note` (**Text (long)**).
+  </Step>
+  <Step title="Say who may use it">
+    Under **Access**, set **See the list** and **Open one record** to **Record owner (owner_id)**.
+  </Step>
+  <Step title="Say whose a row is">
+    Under **Behaviour**, set **Owner field** to `owner_id`.
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+</Steps>
+
+Three choices matter:
+
+- **The app cannot write a job.** `create`, `update` and `delete` have no rule, so only the project can.
+- **`key` is unique.** A second upload of the same name replaces the file and updates the same job.
+- **People see only their own jobs.** `list` and `get` are `owner`.
+
+**What you should see:** the bucket in **Storage**, and an empty table in **Database**.
+
+**Why:** the upload is the only thing the person does. Everything else is written after the file is there.
+
+## 2. Read the size from the bytes
+
+A function cannot use `sharp` or `canvas`. Those packages carry a program made for one kind of machine. For a print shop you do not need to redraw the picture. You need its width and height, which sit near the start of a JPEG or a PNG.
+
+```ts on-upload.ts
+const MIN_SIDE = 1200;
+
+function readSize(bytes: Uint8Array, type: string) {
+  if (type === "image/png") return pngSize(bytes);
+  if (type === "image/jpeg") return jpegSize(bytes);
+  return null;
+}
+
+function pngSize(bytes: Uint8Array) {
+  if (bytes.length < 24) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x89504e47) return null;
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+function jpegSize(bytes: Uint8Array) {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) return null;
+    const marker = bytes[i + 1];
+    const length = (bytes[i + 2] << 8) + bytes[i + 3];
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return { height: (bytes[i + 5] << 8) + bytes[i + 6], width: (bytes[i + 7] << 8) + bytes[i + 8] };
+    }
+    i += 2 + length;
+  }
+  return null;
+}
+```
+
+WebP is allowed in the bucket. This reader does not open it, so a WebP job stays `new` until staff look at it. That is honest: better a job that waits than a size that is a guess.
+
+**What you should see:** nothing yet. This is only the helper.
+
+**Why:** a photo of 400 pixels on the short side looks fine on a phone and prints as a blur.
+
+## 3. Write the job when a file arrives
+
+`file.created` is always on. The event holds the bucket, the key, the size and the owner. The bytes are not in it. Read them with `ctx.admin.storage`.
+
+```ts on-upload.ts
+export default async (req, ctx) => {
+  const file = ctx.event.data;
+  if (file.bucket !== "originals") return;
+  if (!file.owner_id) return;
+
+  const blob = await ctx.admin.storage.from("originals").download(file.key);
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const size = readSize(bytes, file.content_type);
+
+  let status = "ready";
+  let note = null;
+  if (!size) {
+    status = "waiting";
+    note = "Staff will check this file.";
+  } else if (Math.min(size.width, size.height) < MIN_SIDE) {
+    status = "too_small";
+    note = `The short side is ${Math.min(size.width, size.height)} pixels. We need ${MIN_SIDE}.`;
+  }
+
+  const existing = await ctx.admin.from("print_jobs").eq("key", file.key).first();
+  const row = {
+    owner_id: file.owner_id,
+    key: file.key,
+    content_type: file.content_type,
+    size: file.size,
+    width: size?.width ?? null,
+    height: size?.height ?? null,
+    status,
+    note,
+  };
+
+  const job = existing
+    ? await ctx.admin.from("print_jobs").update(existing.id, row)
+    : await ctx.admin.from("print_jobs").create(row);
+
+  if (status === "ready") {
+    await ctx.queue("tell-ready", { job_id: job.id }, { key: `ready:${job.id}:${file.etag}` });
+  }
+};
+```
+
+Put `readSize` and the helpers in the same file. A function cannot import a second file of yours.
+
+**What you should see:** after an upload, a row in `print_jobs` with `status` of `ready`, `too_small` or `waiting`.
+
+**Why:** the person is not kept waiting. The event runs after the file is stored, and the queue key stops a second mail if the same file is written twice.
+
+## 4. Tell the person the job is ready
+
+The upload already succeeded. Mail can wait, and it can fail without undoing the job.
+
+```ts tell-ready.ts
+export default async (req, ctx) => {
+  const { job_id } = await req.json();
+  const job = await ctx.admin.from("print_jobs").get(job_id);
+  if (job.status !== "ready") return;
+
+  const person = await ctx.admin.http.request({
+    path: `/auth/v1/manage/users/${job.owner_id}`,
+  });
+  if (!person.email) return;
+
+  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: person.email,
+      subject: "Your photo is ready to print",
+      text: `We have ${job.key}. Size ${job.width} by ${job.height}.`,
+      html: `<p>We have <b>${job.key}</b>.</p><p>Size ${job.width} by ${job.height}.</p>`,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!sent.ok) throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+};
+```
+
+`SERVER_KEY` is a secret key of the project, saved as [a variable](/functions/secrets). A function cannot send mail through `ctx.admin`.
+
+**What you should see:** a run of `tell-ready`, and a mail if a provider is connected. Without a provider the mail is kept as `suppressed`.
+
+**Why:** the person may have closed the tab. The mail is the shop's word that the file is good enough.
+
+## 5. Give a link to open the file
+
+The bucket is private. The app asks `print-file` for a short link, and the function checks that the job is theirs.
+
+```ts print-file.ts
+export default async (req, ctx) => {
+  const { job_id } = await req.json().catch(() => ({}));
+  if (typeof job_id !== "string") {
+    return Response.json({ error: "no_job", message: "Choose a job." }, { status: 422 });
+  }
+
+  const job = await ctx.pawabase.from("print_jobs").maybeGet(job_id);
+  if (!job) {
+    return Response.json({ error: "not_found", message: "There is no such job." }, { status: 404 });
+  }
+
+  const link = await ctx.admin.storage
+    .from("originals")
+    .createSignedUrl(job.key, { expiresIn: 300 });
+
+  return { url: link.url, expires_at: link.expires_at, status: job.status };
+};
+```
+
+`maybeGet` as the caller returns nothing when the job is someone else's. The signed link is made as the project, because the bucket's read rule is `owner` and a link for a browser tag cannot carry a token.
+
+**What you should see:** `{ "url": "https://…", "expires_at": 1766…, "status": "ready" }`. After five minutes the link stops working.
+
+**Why:** a public bucket would let anyone who guesses a name open the photo.
+
+## 6. Deploy
+
+Save the mail key, send the three functions, and listen for new files.
+
+<Steps>
+  <Step title="Save the variable">
+    Open **Functions**, then **Variables**. For `SERVER_KEY`, press **New variable**, give the name and your value, and press **Save**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `on-upload`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `on-upload.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `tell-ready`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `tell-ready.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `print-file`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `print-file.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data**.
+  </Step>
+  <Step title="Tell it when to run">
+    Open `on-upload` in **Functions**, go to **Triggers** and press **New trigger**. Choose **When something happens**, type `file.created` under **Event** and press **Save**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```js JavaScript
+import { readFile } from "node:fs/promises";
+const deploy = async (name, settings) =>
+await deploy("on-upload", { access: ["nobody"], admin: true });
+await deploy("tell-ready", { access: ["nobody"], admin: true });
+await deploy("print-file", { access: "signed_in", admin: true });
+```
+
+```python Python
+from pathlib import Path
+deploy("on-upload", access=["nobody"], admin=True)
+deploy("tell-ready", access=["nobody"], admin=True)
+deploy("print-file", access="signed_in", admin=True)
+```
+</CodeGroup>
+
+`access: ["nobody"]` is a role that nobody has. The event and the queue start those functions anyway, and no app can.
+
+The SDKs have no method of their own for deploying, values or triggers, so both use their general request call with the secret key.
+
+**What you should see:** three functions under **Functions**, and a trigger on `on-upload`.
+
+**Why:** until the trigger exists, uploads land and nothing else happens.
+
+## In Studio
+
+You can do all of it there as well:
+
+<Steps>
+  <Step title="Make the bucket">
+    Under **Storage**, press **Create bucket**. Name it `originals`, keep it private, and allow JPEG, PNG and WebP.
+  </Step>
+  <Step title="Make the table">
+    Under **Database**, press **Create table** and add the fields of `print_jobs`. Turn on events.
+  </Step>
+  <Step title="Add the variable">
+    Under **Functions**, open **Variables** and add `SERVER_KEY`.
+  </Step>
+  <Step title="Write the functions">
+    Press **New function** for each, paste the code and press **Deploy**.
+  </Step>
+  <Step title="Set what each may do">
+    Turn on **Full access to data** for all three. Set **Who can call it** to signed-in users for `print-file`.
+  </Step>
+  <Step title="Listen for files">
+    Open `on-upload`, then **Triggers**, press **New trigger** and choose `file.created`.
+  </Step>
+</Steps>
+
+## 7. Use it in the app
+
+### Upload, then watch the job
+
+<CodeGroup>
+```js JavaScript
+const key = `jobs/${crypto.randomUUID()}.jpg`;
+await pawabase.storage.from("originals").upload(key, file);
+
+const job = await pawabase.from("print_jobs").eq("key", key).first();
+console.log(job?.status); // null at first, then "ready" or "too_small"
+```
+
+```python Python
+import uuid
+
+key = f"jobs/{uuid.uuid4()}.jpg"
+pawabase.storage.from_("originals").upload(key, open(path, "rb"), content_type="image/jpeg")
+
+job = pawabase.from_("print_jobs").eq("key", key).first()
+print(job["status"] if job else None)
+```
+
+```bash HTTP
+curl -X PUT "$PAWABASE_URL/storage/v1/object/originals/jobs/harbour.jpg" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: image/jpeg" --data-binary @harbour.jpg
+```
+</CodeGroup>
+
+The job is not there in the same instant as the upload. Ask again, or watch the table with [live data](/realtime/live).
+
+### Ask for a link
+
+<CodeGroup>
+```js JavaScript
+const link = await pawabase.functions.call("print-file", { job_id: job.id });
+window.open(link.url, "_blank");
+```
+
+```python Python
+link = pawabase.functions.call("print-file", {"job_id": job["id"]})
+print(link["url"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/print-file" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d "{ \"job_id\": \"$JOB_ID\" }"
+```
+</CodeGroup>
+
+```json
+{
+  "url": "https://api.example.com/storage/v1/object/originals/jobs/harbour.jpg?token=…",
+  "expires_at": 1766912400,
+  "status": "ready"
+}
+```
+
+### Show a small copy
+
+Picture addresses work on `/storage/v1/files/`. A private bucket still follows its read rule, so the browser has to send the person's token. For a list, ask for a width:
+
+<CodeGroup>
+```js JavaScript
+const thumb = pawabase.storage.from("originals").fileUrl(job.key, {
+  width: 240,
+  height: 240,
+  fit: "cover",
+  format: "auto",
+});
+```
+
+```python Python
+thumb = pawabase.storage.from_("originals").transform_url(
+    job["key"], width=240, height=240, fit="cover", format="auto"
+)
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/storage/v1/files/originals/jobs/harbour.jpg?width=240&height=240&fit=cover&format=auto" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" -o thumb.webp
+```
+</CodeGroup>
+
+Signed links cannot carry those options. Use the picture address while the person is signed in, and the signed link when you hand the file to a program that has no session.
+
+### React
+
+```jsx Upload.jsx
+import { useState } from "react";
+import { pawabase } from "./pawabase";
+
+export function Upload() {
+  const [job, setJob] = useState(null);
+  const [problem, setProblem] = useState("");
+
+  async function onFile(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    setProblem("");
+    const key = `jobs/${crypto.randomUUID()}-${file.name}`;
+    await pawabase.storage.from("originals").upload(key, file);
+
+    for (let i = 0; i < 10; i++) {
+      const row = await pawabase.from("print_jobs").eq("key", key).first();
+      if (row) {
+        setJob(row);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    setProblem("The file is stored. The job is still being written.");
+  }
+
+  return (
+    <div>
+      <input type="file" accept="image/jpeg,image/png,image/webp" onChange={onFile} />
+      {problem && <p role="alert">{problem}</p>}
+      {job && <p>{job.status}: {job.note ?? `${job.width} by ${job.height}`}</p>}
+    </div>
+  );
+}
+```
+
+### Next.js
+
+A server page can list the jobs of the person who is signed in. The upload still happens in the browser, because the file should not pass through your server.
+
+```tsx app/jobs/page.tsx
+import { pawabase } from "@/lib/pawabase";
+
+export default async function Jobs() {
+  const { data } = await pawabase.from("print_jobs").order("created_at", "desc").perPage(20);
+  return (
+    <ul>
+      {data.map((job) => (
+        <li key={job.id}>
+          {job.key}: {job.status}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+### Node
+
+A script on your computer can upload as a person, if you pass their token.
+
+```js Node
+import { readFile } from "node:fs/promises";
+
+const person = pawabase.asUser(process.env.TOKEN);
+await person.storage.from("originals").upload("jobs/harbour.jpg", await readFile("harbour.jpg"), {
+  contentType: "image/jpeg",
+});
+```
+
+### FastAPI
+
+Your own server can list jobs for the person who is calling.
+
+```python main.py
+import os
+from fastapi import FastAPI, Header
+from pawabase import Pawabase
+
+app = FastAPI()
+client = Pawabase(os.environ["PAWABASE_URL"], os.environ["PAWABASE_KEY"],
+                  project=os.environ["PAWABASE_PROJECT"])
+
+@app.get("/jobs")
+def jobs(authorization: str = Header()):
+    person = client.as_user(authorization.removeprefix("Bearer "))
+    return person.from_("print_jobs").order("created_at", "desc").per_page(20).execute().data
+```
+
+## Finished code
+
+### `on-upload.ts`
+
+```ts on-upload.ts
+const MIN_SIDE = 1200;
+
+function readSize(bytes, type) {
+  if (type === "image/png") return pngSize(bytes);
+  if (type === "image/jpeg") return jpegSize(bytes);
+  return null;
+}
+
+function pngSize(bytes) {
+  if (bytes.length < 24) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x89504e47) return null;
+  return { width: view.getUint32(16), height: view.getUint32(20) };
+}
+
+function jpegSize(bytes) {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) return null;
+    const marker = bytes[i + 1];
+    const length = (bytes[i + 2] << 8) + bytes[i + 3];
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return { height: (bytes[i + 5] << 8) + bytes[i + 6], width: (bytes[i + 7] << 8) + bytes[i + 8] };
+    }
+    i += 2 + length;
+  }
+  return null;
+}
+
+export default async (req, ctx) => {
+  const file = ctx.event.data;
+  if (file.bucket !== "originals") return;
+  if (!file.owner_id) return;
+
+  const blob = await ctx.admin.storage.from("originals").download(file.key);
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const size = readSize(bytes, file.content_type);
+
+  let status = "ready";
+  let note = null;
+  if (!size) {
+    status = "waiting";
+    note = "Staff will check this file.";
+  } else if (Math.min(size.width, size.height) < MIN_SIDE) {
+    status = "too_small";
+    note = `The short side is ${Math.min(size.width, size.height)} pixels. We need ${MIN_SIDE}.`;
+  }
+
+  const existing = await ctx.admin.from("print_jobs").eq("key", file.key).first();
+  const row = {
+    owner_id: file.owner_id,
+    key: file.key,
+    content_type: file.content_type,
+    size: file.size,
+    width: size?.width ?? null,
+    height: size?.height ?? null,
+    status,
+    note,
+  };
+
+  const job = existing
+    ? await ctx.admin.from("print_jobs").update(existing.id, row)
+    : await ctx.admin.from("print_jobs").create(row);
+
+  if (status === "ready") {
+    await ctx.queue("tell-ready", { job_id: job.id }, { key: `ready:${job.id}:${file.etag}` });
+  }
+};
+```
+
+### `tell-ready.ts`
+
+```ts tell-ready.ts
+export default async (req, ctx) => {
+  const { job_id } = await req.json();
+  const job = await ctx.admin.from("print_jobs").get(job_id);
+  if (job.status !== "ready") return;
+
+  const person = await ctx.admin.http.request({
+    path: `/auth/v1/manage/users/${job.owner_id}`,
+  });
+  if (!person.email) return;
+
+  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: person.email,
+      subject: "Your photo is ready to print",
+      text: `We have ${job.key}. Size ${job.width} by ${job.height}.`,
+      html: `<p>We have <b>${job.key}</b>.</p><p>Size ${job.width} by ${job.height}.</p>`,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!sent.ok) throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+};
+```
+
+### `print-file.ts`
+
+```ts print-file.ts
+export default async (req, ctx) => {
+  const { job_id } = await req.json().catch(() => ({}));
+  if (typeof job_id !== "string") {
+    return Response.json({ error: "no_job", message: "Choose a job." }, { status: 422 });
+  }
+
+  const job = await ctx.pawabase.from("print_jobs").maybeGet(job_id);
+  if (!job) {
+    return Response.json({ error: "not_found", message: "There is no such job." }, { status: 404 });
+  }
+
+  const link = await ctx.admin.storage
+    .from("originals")
+    .createSignedUrl(job.key, { expiresIn: 300 });
+
+  return { url: link.url, expires_at: link.expires_at, status: job.status };
+};
+```
+
+## More you can add
+
+### Clean up when a file is deleted
+
+Listen for `file.deleted` and remove the job:
+
+```ts on-delete.ts
+export default async (req, ctx) => {
+  const file = ctx.event.data;
+  if (file.bucket !== "originals") return;
+  const job = await ctx.admin.from("print_jobs").eq("key", file.key).first();
+  if (job) await ctx.admin.from("print_jobs").delete(job.id);
+};
+```
+
+### Tell staff about a file that is too small
+
+Turn on a chat webhook, or mail the shop:
+
+```ts
+if (status === "too_small") {
+  await ctx.queue("tell-staff", { job_id: job.id }, { key: `small:${job.id}` });
+}
+```
+
+### Keep a print size on the job
+
+Add `print_cm` and work it out from the pixels and 300 dots to the inch. Do it in the function, never in the app.
+
+### Watch the job on the page
+
+`print_jobs` has events on. [Live data](/realtime/live) can show `ready` without asking again.
+
+## Try it
+
+Upload a large JPEG, then a small one:
+
+| Do this | You should see |
+| --- | --- |
+| Upload a JPEG of 2400 by 1600 | A job with `ready`, and a mail |
+| Upload a JPEG of 400 by 300 | A job with `too_small`, and no mail |
+| Upload a WebP | A job with `waiting` |
+| Replace the same key | The same job, updated |
+| Ask `print-file` for someone else's job | `404 not_found` |
+| Call `on-upload` from the app | `403`, because nobody has the role |
+
+Press **Run** in Studio, or send an event yourself from **Functions** and **Events**.
+
+## Options
+
+What the event gives `on-upload`:
+
+| Field | What it is |
+| --- | --- |
+| `bucket` | The bucket name |
+| `key` | The file name, including folders |
+| `size` | Bytes |
+| `content_type` | What the bucket stored |
+| `etag` | Changes when the file is replaced |
+| `owner_id` | Who uploaded it, or empty for a secret key |
+| `replaced` | `true` when a file of that name was already there |
+
+What `print-file` takes:
+
+| Field | What it is |
+| --- | --- |
+| `job_id` | The job to open |
+
+What it can answer:
+
+| Status | `error` | Why |
+| --- | --- | --- |
+| 200 | | A link |
+| 401 | `not_signed_in` | Nobody is signed in |
+| 404 | `not_found` | No such job, or not theirs |
+| 422 | `no_job` | The body has no `job_id` |
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Time for one run | 30 seconds |
+| Memory | 64 MB. A 20 MB file fits; two at once may not |
+| Picture source | 25 MB, 40 megapixels, side 4096 |
+| Signed link | 300 seconds here. The default is 300, and you may ask for more |
+| Request body of a function | 6 MB. That is why the file goes to the bucket, not through the function |
+| Queue data | 1 MB. Send the job id, not the bytes |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The file is there and no job appears">
+    `on-upload` has no trigger, or **Full access to data** is off. Look at the runs of `on-upload`.
+  </Accordion>
+  <Accordion title="403 not_allowed: admin is off for this function">
+    Turn on **Full access to data**. The function reads files and writes jobs past the rules.
+  </Accordion>
+  <Accordion title="This bucket does not take files of the type application/octet-stream">
+    The app sent no content type. Set `contentType` on the upload, or the browser's `File` type.
+  </Accordion>
+  <Accordion title="The job stays waiting for a JPEG">
+    The file is not a real JPEG, or the size marker sits after a large block of other data. Staff can open it.
+  </Accordion>
+  <Accordion title="Mail said 401 or 403">
+    `SERVER_KEY` is missing or is a publishable key. It has to start with `pb_sk_`.
+  </Accordion>
+  <Accordion title="NetworkError in tell-ready on my own computer">
+    `PAWABASE_URL` is `localhost` there, and functions may not reach your own network. Allow it for development with `FUNCTIONS_PRIVATE_NETWORK`. See [settings](/host/settings).
+  </Accordion>
+  <Accordion title="The thumbnail is broken in the browser">
+    A private picture address needs the person's token. An `img` tag does not send it. Fetch the picture, or use a signed link without a size.
+  </Accordion>
+  <Accordion title="A run stops after 30 seconds">
+    The file is large, or the function downloads it twice. Read it once.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Run on an event" icon="/icons/functions.svg" href="/functions/events">
+    Files, rows and sign-ups that start your code.
+  </Card>
+  <Card title="Pictures" icon="/icons/files.svg" href="/files/pictures">
+    Width, fit and format on the address.
+  </Card>
+  <Card title="Files in a function" icon="/icons/files.svg" href="/functions/files">
+    Read, make and return files.
+  </Card>
+  <Card title="Send mail from a function" icon="/icons/mail.svg" href="/functions/mail">
+    A notice when the job is ready.
+  </Card>
+</CardGroup>

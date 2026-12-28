@@ -1,0 +1,850 @@
+---
+title: "Build: a payment webhook"
+description: "Hear from Paystack or Stripe and act once."
+---
+
+A person pays on the page of Paystack or Stripe. Then they close the tab, lose their connection, or open your thank-you page without paying at all. None of that tells you anything. The one thing that counts is the signed message the payment service sends to your project, and it may come late, twice, or not at all.
+
+This build handles all of it, for both services:
+
+| Function | What it does | Started by |
+| --- | --- | --- |
+| `start-payment` | Gets an address where the person can pay | The app |
+| `settle-payments` | Marks an order as paid, once | The webhook, and a schedule that looks for lost messages |
+| `refund-order` | Gives money back | Staff |
+
+The app only ever does this:
+
+<CodeGroup>
+```js JavaScript
+const { pay_at } = await pawabase.functions.call("start-payment", {
+  order_id: order.id,
+  provider: "paystack",
+});
+window.location.assign(pay_at);
+```
+
+```python Python
+started = pawabase.functions.call("start-payment", {
+    "order_id": order["id"],
+    "provider": "paystack",
+})
+print("Pay at", started["pay_at"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/start-payment" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d "{ \"order_id\": \"$ORDER_ID\", \"provider\": \"paystack\" }"
+```
+</CodeGroup>
+
+For a shorter way with Paystack alone, see [the guide](/guides/paystack).
+
+## How it goes
+
+<Steps>
+  <Step title="The app asks to pay for an order">
+    It sends the order's id, and no amount.
+  </Step>
+  <Step title="Your project writes down a payment">
+    With the amount from the order, and a reference nobody else has.
+  </Step>
+  <Step title="The person pays">
+    On the service's own page. Card numbers never touch your app.
+  </Step>
+  <Step title="The service tells your project">
+    Pawabase checks the signature, keeps the message and answers at once.
+  </Step>
+  <Step title="Your function compares and settles">
+    The reference, the amount and the currency have to fit. Then payment and order change together.
+  </Step>
+  <Step title="The screen changes">
+    The app watches the order. It needs to know nothing about webhooks.
+  </Step>
+</Steps>
+
+## Before you start
+
+You need a table of orders. The one from [the checkout](/functions/build-checkout) fits: it has `owner_id`, `email`, `status`, which starts as `new`, and `total` in the smallest unit.
+
+`admin` is a client with the secret key, on your server or your own computer:
+
+<CodeGroup>
+```js JavaScript
+import { createClient } from "@pawabase/client";
+
+const admin = createClient({
+  url: process.env.PAWABASE_URL,
+  project: process.env.PAWABASE_PROJECT,
+  apiKey: process.env.PAWABASE_SECRET_KEY,
+});
+```
+
+```python Python
+import os
+from pawabase import Pawabase
+
+admin = Pawabase(
+    os.environ["PAWABASE_URL"],
+    os.environ["PAWABASE_SECRET_KEY"],
+    project=os.environ["PAWABASE_PROJECT"],
+)
+```
+
+```bash HTTP
+export PAWABASE_URL=https://api.example.com
+export PAWABASE_SECRET_KEY=pb_sk_…
+```
+</CodeGroup>
+
+Use the **test** keys of Paystack or Stripe until all of this works.
+
+## 1. A table for payments
+
+One order can have several payments: a card that was refused, then one that worked. So payments get a table of their own.
+
+<Steps>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `payments`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `reference` (**Text (long)**, required, unique), `order_id` (**UUID**, required, linked to `orders`), `owner_id` (**Text (long)**, required), `provider` (**Text (long)**, required), `provider_id` (**Text (long)**), `amount` (**Integer**, required), `currency` (**Text (long)**, required), `status` (**Text (long)**, required, default `started`), `paid_at` (**Date & time**).
+  </Step>
+  <Step title="Say who may use it">
+    Under **Access**, set **See the list** and **Open one record** to **Record owner (owner_id)**.
+  </Step>
+  <Step title="Say whose a row is">
+    Under **Behaviour**, set **Owner field** to `owner_id`.
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+  <Step title="Mark fields write only">
+    On **Columns**, open `provider_id` and switch on **Write only**. Press **Save columns**.
+  </Step>
+</Steps>
+
+`provider_id` is the service's own id, which you need to look a payment up or to give money back. `on_delete: restrict` stops anyone from deleting an order that has a payment.
+
+A payment moves through these:
+
+| `status` | Meaning |
+| --- | --- |
+| `started` | The person has an address to pay at |
+| `paid` | The service said so, and it fits |
+| `wrong_amount` | Something was paid that does not fit. Somebody has to look |
+| `refunding` | You asked for the money to go back |
+| `refunded` | It went back |
+
+## 2. Keep the keys
+
+<Steps>
+  <Step title="Save the variables">
+    Open **Functions**, then **Variables**. For `PAYSTACK_SECRET_KEY`, `STRIPE_SECRET_KEY`, `SHOP_URL`, press **New variable**, give the name and your value, and press **Save**.
+  </Step>
+</Steps>
+
+Leave out the service you do not use. Once saved, only their names can be read back.
+
+## 3. Start a payment
+
+The order is read as the person who calls, so somebody else's order is simply not found. The amount comes from the order.
+
+```ts start-payment.ts
+const no = (status, error, message) => Response.json({ error, message }, { status });
+
+/** Asks a service, and throws with its own words when it says no. */
+async function ask(url, init) {
+  const answer = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
+  const said = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw new Error(`${new URL(url).host} said ${answer.status}: ${JSON.stringify(said)}`);
+  return said;
+}
+
+const start = {
+  async paystack({ reference, amount, currency, email }, env) {
+    const { data } = await ask("https://api.paystack.co/transaction/initialize", {
+      method: "POST",
+      headers: { authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        reference,
+        amount,
+        currency,
+        email,
+        callback_url: `${env.SHOP_URL}/thanks`,
+      }),
+    });
+    return { pay_at: data.authorization_url, provider_id: reference };
+  },
+
+  async stripe({ reference, amount, currency, email, order_id }, env) {
+    const session = await ask("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+        "content-type": "application/x-www-form-urlencoded",
+        "idempotency-key": reference,
+      },
+      body: new URLSearchParams({
+        mode: "payment",
+        customer_email: email,
+        client_reference_id: reference,
+        success_url: `${env.SHOP_URL}/thanks?order=${order_id}`,
+        cancel_url: `${env.SHOP_URL}/orders/${order_id}`,
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": currency.toLowerCase(),
+        "line_items[0][price_data][unit_amount]": String(amount),
+        "line_items[0][price_data][product_data][name]": `Order ${order_id.slice(0, 8)}`,
+      }).toString(),
+    });
+    return { pay_at: session.url, provider_id: session.id };
+  },
+};
+
+export default async (req, ctx) => {
+  const { order_id, provider = "paystack" } = await req.json().catch(() => ({}));
+  if (!Object.hasOwn(start, provider)) return no(422, "unknown_provider", "Choose paystack or stripe.");
+  if (!order_id) return no(422, "order_missing", "Say which order.");
+
+  const order = await ctx.pawabase.from("orders").maybeGet(order_id); // theirs, or null
+  if (!order) return no(404, "not_found", "There is no such order.");
+  if (order.status !== "new") return no(409, "not_payable", `This order is ${order.status}.`);
+
+  const email = order.email ?? ctx.user.email;
+  if (!email) return no(422, "email_missing", "Add an email address first.");
+
+  const payment = {
+    reference: `${order.id.slice(0, 8)}-${crypto.randomUUID()}`,
+    amount: order.total,
+    currency: "NGN",
+  };
+  await ctx.admin.from("payments").create({
+    ...payment,
+    order_id: order.id,
+    owner_id: ctx.user.id,
+    provider,
+  });
+
+  const { pay_at, provider_id } = await start[provider]({ ...payment, email, order_id: order.id }, ctx.env);
+
+  const row = await ctx.admin.from("payments").eq("reference", payment.reference).first();
+  await ctx.admin.from("payments").update(row.id, { provider_id });
+
+  return { pay_at, reference: payment.reference };
+};
+```
+
+The payment is written down **before** the service is asked. If something breaks between the two, you have a payment that nobody paid, which does no harm. The other way round, somebody could pay for something you know nothing about.
+
+<Warning>Never take the amount from the app. Anyone can change what their browser sends.</Warning>
+
+## 4. Settle it
+
+Both services end in the same place. First, turn what each says into the same few words:
+
+```ts settle-payments.ts
+/** What a message means to us, or nothing. */
+const read = {
+  paystack({ type, data: { data } }) {
+    if (type === "charge.success") {
+      return { did: "paid", reference: data.reference, amount: data.amount, currency: data.currency };
+    }
+    if (type === "refund.processed") {
+      return { did: "refunded", reference: data.transaction_reference };
+    }
+  },
+
+  stripe({ type, data: { data } }) {
+    const thing = data.object;
+    const paid =
+      (type === "checkout.session.completed" && thing.payment_status === "paid") ||
+      type === "checkout.session.async_payment_succeeded";
+    if (paid) {
+      return {
+        did: "paid",
+        reference: thing.client_reference_id,
+        amount: thing.amount_total,
+        currency: thing.currency.toUpperCase(),
+        provider_id: thing.payment_intent,
+      };
+    }
+    if (type === "charge.refunded" && thing.refunded) {
+      return { did: "refunded", provider_id: thing.payment_intent };
+    }
+  },
+};
+```
+
+`ctx.event.data` is the whole message. Both services put a `data` of their own inside it, which is why there are two.
+
+Then the part that must happen once:
+
+```ts settle-payments.ts
+async function paid({ reference, amount, currency, provider_id }, ctx) {
+  const [done] = await ctx.sql`
+    with paid as (
+      update payments
+      set status = 'paid', paid_at = now(), provider_id = coalesce(${provider_id ?? null}, provider_id)
+      where reference = ${reference}
+        and amount = ${amount}
+        and currency = ${currency}
+        and status = 'started'
+      returning order_id
+    ), changed as (
+      update orders set status = 'paid'
+      where id in (select order_id from paid) and status = 'new'
+      returning id
+    )
+    select (select order_id::text from paid) as order_id,
+           (select count(*)::int from changed) as orders`;
+
+  if (done.order_id && done.orders === 1) {
+    await ctx.emit("order.paid", { order_id: done.order_id, amount, currency });
+    return "settled";
+  }
+
+  if (done.order_id) {
+    // Good money for an order that was cancelled, expired or paid already
+    await ctx.emit("payment.needs_help", { reference, order_id: done.order_id, why: "order_not_open" });
+    return "late";
+  }
+
+  // Nothing changed: why?
+  const [known] = await ctx.sql`
+    select status, amount, currency from payments where reference = ${reference}`;
+  if (!known) throw new Error(`No payment has the reference ${reference}`);
+  if (known.status !== "started") return "repeat";
+
+  await ctx.sql`
+    update payments set status = 'wrong_amount' where reference = ${reference} and status = 'started'`;
+  await ctx.emit("payment.needs_help", { reference, why: "wrong_amount", amount, currency, wanted: known.amount });
+  return "wrong_amount";
+}
+```
+
+Why this acts once, whatever happens:
+
+| What happens | What the function does |
+| --- | --- |
+| The same message twice | Pawabase notices most repeats. For the rest, `status = 'started'` is no longer true, and nothing changes |
+| Two messages at the same instant | The second waits for the first, looks again, and finds `paid` |
+| The run dies half way | Payment and order are one statement. Either both changed or neither did, and the next try does it all |
+| A smaller amount was paid | The `where` does not fit. The order stays open |
+| The person paid twice, with two cards | The second payment is real, but its order is not `new`. You hear of it |
+
+One gap is left. If the run dies after the statement and before `ctx.emit`, the next try finds a repeat and says nothing. For what must never be missed, start from the row and not from the event: turn on `events` for `orders`, and listen for `orders.updated`. That one is written in the same moment as the change.
+
+The refund is simpler:
+
+```ts settle-payments.ts
+async function refunded({ reference, provider_id }, ctx) {
+  await ctx.sql`
+    with back as (
+      update payments set status = 'refunded'
+      where (reference = ${reference ?? null} or provider_id = ${provider_id ?? null})
+        and status in ('paid', 'refunding')
+      returning order_id
+    )
+    update orders set status = 'refunded' where id in (select order_id from back)`;
+  return "refunded";
+}
+```
+
+And the front door:
+
+```ts settle-payments.ts
+export default async (req, ctx) => {
+  if (ctx.trigger.kind === "schedule") return lookForLost(ctx);
+
+  const said = read[ctx.event.source]?.(ctx.event);
+  if (!said) return; // a type we do not act on
+
+  const result = said.did === "paid" ? await paid(said, ctx) : await refunded(said, ctx);
+  console.log(ctx.event.source, ctx.event.type, said.reference ?? said.provider_id, result);
+};
+```
+
+`ctx.event.source` is the name of the webhook. In the next step you call them `paystack` and `stripe`.
+
+## 5. Look for lost messages
+
+Webhooks are reliable, and still one gets lost now and then: a key was wrong for an hour, or the address was not saved. So ask about payments that have been open for a while. Then the webhook is the quick way and this is the sure one.
+
+```ts settle-payments.ts
+const lookUp = {
+  async paystack(payment, env) {
+    const answer = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(payment.reference)}`,
+      { headers: { authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}` }, signal: AbortSignal.timeout(10_000) },
+    );
+    if (!answer.ok) return null; // nobody opened the page
+    const { data } = await answer.json();
+    return data.status === "success"
+      ? { reference: data.reference, amount: data.amount, currency: data.currency }
+      : null;
+  },
+
+  async stripe(payment, env) {
+    if (!payment.provider_id?.startsWith("cs_")) return null;
+    const answer = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(payment.provider_id)}`,
+      { headers: { authorization: `Bearer ${env.STRIPE_SECRET_KEY}` }, signal: AbortSignal.timeout(10_000) },
+    );
+    if (!answer.ok) return null;
+    const session = await answer.json();
+    return session.payment_status === "paid"
+      ? {
+          reference: session.client_reference_id,
+          amount: session.amount_total,
+          currency: session.currency.toUpperCase(),
+          provider_id: session.payment_intent,
+        }
+      : null;
+  },
+};
+
+async function lookForLost(ctx) {
+  const open = await ctx.sql`
+    select reference, provider, provider_id from payments
+    where status = 'started'
+      and created_at between now() - interval '2 days' and now() - interval '10 minutes'
+    order by created_at desc
+    limit 20`;
+
+  for (const payment of open) {
+    const found = await lookUp[payment.provider](payment, ctx.env).catch((error) => {
+      console.warn(payment.reference, error.message);
+      return null;
+    });
+    if (found) console.warn("Found without a webhook:", payment.reference, await paid(found, ctx));
+  }
+}
+```
+
+Twenty at a time fits well into 30 seconds. If you see "Found without a webhook" often, something is wrong with the webhook.
+
+<Tip>If [orders expire](/functions/build-checkout#9-give-back-what-nobody-paid-for) after half an hour in your shop, look every ten minutes. A lost payment is then found before its order closes.</Tip>
+
+## 6. Deploy, and connect the services
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `start-payment`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `start-payment.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `settle-payments`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `settle-payments.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **SQL**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `settle-payments` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`10m`). Press **Save**.
+  </Step>
+  <Step title="Add the webhook">
+    Open **Webhooks**, **Incoming**, and press **New webhook**. Name it `it`.  Press **Create**.
+  </Step>
+  <Step title="Add the webhook">
+    Open **Webhooks**, **Incoming**, and press **New webhook**. Name it `it`.  Press **Create**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```js JavaScript
+import { readFile } from "node:fs/promises";
+const deploy = async (name, settings) =>
+await deploy("start-payment", { access: "signed_in", admin: true });
+await deploy("settle-payments", { access: ["nobody"], sql: true });
+const webhook = (name, secret) =>
+console.log((await webhook("paystack", process.env.PAYSTACK_SECRET_KEY)).url);
+console.log((await webhook("stripe", process.env.STRIPE_WEBHOOK_SECRET)).url);
+```
+
+```python Python
+from pathlib import Path
+deploy("start-payment", access="signed_in", admin=True)
+deploy("settle-payments", access=["nobody"], sql=True)
+print(webhook("paystack", os.environ["PAYSTACK_SECRET_KEY"])["url"])
+print(webhook("stripe", os.environ["STRIPE_WEBHOOK_SECRET"])["url"])
+```
+</CodeGroup>
+
+Then give each service its address:
+
+| | Paystack | Stripe |
+| --- | --- | --- |
+| Where | **Settings**, **API Keys & Webhooks** | **Webhooks**, add an endpoint |
+| Address | `…/webhooks/v1/paystack` | `…/webhooks/v1/stripe` |
+| Events | All are sent | `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `charge.refunded` |
+| The secret here | The secret key | The endpoint's `whsec_…`, which is not the API key |
+
+<Warning>`access: ["nobody"]` matters on `settle-payments`. Without it, anyone with your publishable key could call it and make up a payment.</Warning>
+
+## In Studio
+
+<Steps>
+  <Step title="Add the variables">
+    Under **Functions**, then **Variables**: the keys and `SHOP_URL`.
+  </Step>
+  <Step title="Write both functions">
+    Paste the code and press **Deploy**. Under **Settings**, turn on **Full access to data** for `start-payment` and **SQL** for `settle-payments`.
+  </Step>
+  <Step title="Add the schedule">
+    Under **Triggers** of `settle-payments`: every 10 minutes.
+  </Step>
+  <Step title="Add the webhooks">
+    Under **Webhooks**, then **Incoming**: one from Paystack, one from Stripe, both running `settle-payments`.
+  </Step>
+  <Step title="Watch it work">
+    Pay with a test card. The message shows up under **Runs** of the webhook, with the function it ran and what that logged.
+  </Step>
+</Steps>
+
+## 7. The app
+
+### Send the person away to pay
+
+```jsx PayButton.jsx
+import { useState } from "react";
+import { ApiError } from "@pawabase/client";
+import { pawabase } from "./pawabase";
+
+export function PayButton({ orderId }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+
+  async function pay() {
+    setBusy(true);
+    setProblem("");
+    try {
+      const { pay_at } = await pawabase.functions.call("start-payment", { order_id: orderId });
+      window.location.assign(pay_at);
+    } catch (error) {
+      setProblem(error instanceof ApiError && error.status < 500 ? error.message : "That did not work. Try again.");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button onClick={pay} disabled={busy}>{busy ? "One moment…" : "Pay"}</button>
+      {problem && <p role="alert">{problem}</p>}
+    </>
+  );
+}
+```
+
+### Wait on the thank-you page
+
+The person often comes back before the message does. Watch the order, and say "thank you" when it is true:
+
+<CodeGroup>
+```js JavaScript
+// The table needs "events": true to be watched
+const live = pawabase.realtime.live(
+  "orders",
+  { filter: { id: `eq.${orderId}` }, limit: 1 },
+  ({ data }) => {
+    if (data[0]?.status === "paid") {
+      live.stop();
+      showThanks(data[0]);
+    }
+  },
+);
+```
+
+```python Python
+import time
+
+def wait_until_paid(order_id: str, seconds: int = 120) -> bool:
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if pawabase.from_("orders").get(order_id)["status"] == "paid":
+            return True
+        time.sleep(3)
+    return False
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/rest/v1/orders/$ORDER_ID" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+After a minute, say that you are still waiting and will send a mail. Do not say it failed: you do not know that.
+
+### From Next.js on the server
+
+```ts app/orders/[id]/pay/route.ts
+import { createClient } from "@pawabase/client";
+import { cookies } from "next/headers";
+
+export async function POST(_: Request, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const token = (await cookies()).get("access_token")?.value; // however you keep it
+  if (!token) return Response.redirect(new URL("/sign-in", process.env.SHOP_URL), 303);
+
+  const person = createClient({
+    url: process.env.PAWABASE_URL!,
+    project: process.env.PAWABASE_PROJECT!,
+    apiKey: process.env.PAWABASE_KEY!,
+    accessToken: token,
+  });
+  const { pay_at } = await person.functions.call<{ pay_at: string }>("start-payment", { order_id: id });
+  return Response.redirect(pay_at, 303);
+}
+```
+
+### From FastAPI
+
+```python main.py
+from fastapi import FastAPI, Header
+from fastapi.responses import RedirectResponse
+
+app = FastAPI()
+
+@app.post("/orders/{order_id}/pay")
+def pay(order_id: str, authorization: str = Header()):
+    person = pawabase.as_user(authorization.removeprefix("Bearer "))
+    started = person.functions.call("start-payment", {"order_id": order_id})
+    return RedirectResponse(started["pay_at"], status_code=303)
+```
+
+## 8. What comes after
+
+`settle-payments` ends with an event. Everything else listens for it, and none of it can break the payment.
+
+```ts pack-order.ts
+// Started by the event order.paid
+export default async (req, ctx) => {
+  const { order_id } = ctx.event.data;
+  await ctx.admin.from("packing_list").create({ order_id });
+  await ctx.queue("send-receipt", { order_id }, { key: `paid:${order_id}` });
+};
+```
+
+<Steps>
+  <Step title="Tell it when to run">
+    Open `pack-order` in **Functions**, go to **Triggers** and press **New trigger**. Choose **When something happens**, type `order.paid` under **Event** and press **Save**.
+  </Step>
+</Steps>
+
+A server elsewhere can hear the same event through [an outgoing webhook](/webhooks/send).
+
+Give `payment.needs_help` a listener too, one that writes to a person. Those are the cases no program should decide: money that came too late, or an amount that does not fit.
+
+## 9. Give money back
+
+Only staff may, and the status stops two of them from doing it at once.
+
+```ts refund-order.ts
+const no = (status, error, message) => Response.json({ error, message }, { status });
+
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+
+  // Whoever gets the row does the refund
+  const [payment] = await ctx.sql`
+    update payments set status = 'refunding'
+    where order_id = ${order_id} and status = 'paid'
+    returning id::text, reference, provider, provider_id, amount`;
+  if (!payment) return no(409, "nothing_to_refund", "This order has no payment that can go back.");
+
+  const answer =
+    payment.provider === "paystack"
+      ? await fetch("https://api.paystack.co/refund", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ctx.env.PAYSTACK_SECRET_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({ transaction: payment.reference }),
+          signal: AbortSignal.timeout(15_000),
+        })
+      : await fetch("https://api.stripe.com/v1/refunds", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ctx.env.STRIPE_SECRET_KEY}`,
+            "content-type": "application/x-www-form-urlencoded",
+            "idempotency-key": `refund-${payment.reference}`,
+          },
+          body: new URLSearchParams({ payment_intent: payment.provider_id }).toString(),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+  if (!answer.ok) {
+    console.error("Refund refused", payment.reference, answer.status, await answer.text());
+    await ctx.sql`update payments set status = 'paid' where id = ${payment.id} and status = 'refunding'`;
+    return no(502, "refund_refused", "The payment service said no. Look at the logs.");
+  }
+  return { status: "refunding", amount: payment.amount };
+};
+```
+
+Deploy it with `access: ["staff"]` and `sql: true`. When the money has gone back, the service sends a message, and `settle-payments` sets `refunded`.
+
+<Note>If the service does not answer in time, the payment stays `refunding`. Look in the service's dashboard before you try again: it may have worked.</Note>
+
+<CodeGroup>
+```js JavaScript
+// Signed in as staff
+await pawabase.functions.call("refund-order", { order_id: orderId });
+```
+
+```python Python
+# Signed in as staff
+pawabase.functions.call("refund-order", {"order_id": order_id})
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/refund-order" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $STAFF_TOKEN" \
+  -H "content-type: application/json" -d "{ \"order_id\": \"$ORDER_ID\" }"
+```
+</CodeGroup>
+
+## Try it without paying
+
+Start a payment, take its `reference`, and sign a message the way Paystack does:
+
+<CodeGroup>
+```js JavaScript
+import { createHmac } from "node:crypto";
+
+const body = JSON.stringify({
+  event: "charge.success",
+  data: { reference, amount: 9000000, currency: "NGN", status: "success" },
+});
+
+const answer = await fetch(`${process.env.PAWABASE_URL}/webhooks/v1/paystack`, {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-paystack-signature": createHmac("sha512", process.env.PAYSTACK_SECRET_KEY).update(body).digest("hex"),
+  },
+  body,
+});
+console.log(answer.status); // 200
+```
+
+```python Python
+import hashlib, hmac, json
+import httpx
+
+body = json.dumps({
+    "event": "charge.success",
+    "data": {"reference": reference, "amount": 9000000, "currency": "NGN", "status": "success"},
+}).encode()
+
+signature = hmac.new(os.environ["PAYSTACK_SECRET_KEY"].encode(), body, hashlib.sha512).hexdigest()
+answer = httpx.post(
+    f"{os.environ['PAWABASE_URL']}/webhooks/v1/paystack",
+    content=body,
+    headers={"content-type": "application/json", "x-paystack-signature": signature},
+)
+print(answer.status_code)  # 200
+```
+
+```bash HTTP
+BODY="{\"event\":\"charge.success\",\"data\":{\"reference\":\"$REFERENCE\",\"amount\":9000000,\"currency\":\"NGN\"}}"
+SIGNATURE=$(printf '%s' "$BODY" | openssl dgst -sha512 -hmac "$PAYSTACK_SECRET_KEY" -r | cut -d' ' -f1)
+
+curl -i -X POST "$PAWABASE_URL/webhooks/v1/paystack" \
+  -H "content-type: application/json" -H "x-paystack-signature: $SIGNATURE" -d "$BODY"
+```
+</CodeGroup>
+
+Go through these before you take real money:
+
+| Do this | You should see |
+| --- | --- |
+| Send the message | The order is `paid` |
+| Send it again, unchanged | `200`, `repeats` goes up, no run |
+| Send it with a space added to the body, signed again | A run that logs `repeat` |
+| Send an amount of 1 for another payment | `wrong_amount`, and the order stays `new` |
+| Send a wrong signature | `401 refused`, nothing runs |
+| Turn the webhook off and pay with a test card | The schedule finds it within 20 minutes |
+
+Then change the keys for the live ones, in the variables and in both webhooks. Test and live have different keys and different signing secrets.
+
+## Options
+
+What `start-payment` takes:
+
+| Field | Default | What it is |
+| --- | --- | --- |
+| `order_id` | needed | The order to pay for |
+| `provider` | `paystack` | `paystack` or `stripe` |
+
+What it answers:
+
+| Status | `error` | Why |
+| --- | --- | --- |
+| 200 | | `pay_at` and `reference` |
+| 401 | `not_signed_in` | Nobody is signed in |
+| 404 | `not_found` | No such order, or not theirs |
+| 409 | `not_payable` | It is paid, cancelled or expired |
+| 422 | `unknown_provider`, `order_missing`, `email_missing` | Something is missing |
+| 500 | `function_failed` | The service said no. The logs have its words |
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Tries for one message | 5, over about a quarter of an hour. After that, [replay it](/webhooks/receive#run-one-again) |
+| Messages kept | 30 days, the latest 5,000 for each webhook |
+| Age of a signature from Stripe | 5 minutes |
+| Payments the schedule looks at | 20 each time, not older than 2 days. Both are yours to change |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Every message is refused with 401">
+    For Paystack the secret is the secret key of the same mode, test or live. For Stripe it is the endpoint's `whsec_…`. See [why a message was refused](/webhooks/receive#why-a-message-was-refused).
+  </Accordion>
+  <Accordion title="No payment has the reference …">
+    The payment was made somewhere else with the same account, such as a payment page or another project. If that is normal for you, return in place of throwing.
+  </Accordion>
+  <Accordion title="The message ran and the order is still new">
+    Look at the log line. `wrong_amount` means amount or currency differ: Stripe counts in cents and Paystack in kobo, and both must be the smallest unit. `late` means the order was not `new` any more.
+  </Accordion>
+  <Accordion title="500 function_failed from start-payment">
+    Read the run's log. The service's own answer is in it. Often the key belongs to the other mode, or the account cannot take that currency.
+  </Accordion>
+  <Accordion title="The run has no source it knows">
+    `read[ctx.event.source]` goes by the webhook's name. Call them `paystack` and `stripe`, or change the names in `read`.
+  </Accordion>
+  <Accordion title="The thank-you page never changes">
+    The table `orders` needs `"events": true` to be watched, and the person has to be signed in as the owner. Look at the order itself: if it is `paid`, the webhook did its work.
+  </Accordion>
+  <Accordion title="403 not_allowed: admin is off for this function">
+    Turn on **Full access to data** for `start-payment`.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Build: a checkout" icon="/icons/apps.svg" href="/functions/build-checkout">
+    Where the orders come from.
+  </Card>
+  <Card title="Receive webhooks" icon="/icons/webhooks.svg" href="/webhooks/receive">
+    Repeats, replays and refusals in full.
+  </Card>
+  <Card title="Payments with Paystack" icon="/icons/guides.svg" href="/guides/paystack">
+    The short way, for one service.
+  </Card>
+  <Card title="Call other services" icon="/icons/functions.svg" href="/functions/fetch">
+    Time limits, errors and tries with fetch.
+  </Card>
+</CardGroup>

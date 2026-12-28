@@ -1,0 +1,655 @@
+---
+title: "More work than one run allows"
+description: "Split it and carry on."
+---
+
+A function has a short life. By default it may run for 30 seconds. A night of unpaid invoices, a folder of files, or a list of ten thousand members will not fit in that time. This page is about splitting the work so each run does a piece, writes down where it stopped, and the next run carries on.
+
+You already know how to [set a time](/schedules/overview). Here the clock is only the starter. The job itself has to be small enough to finish, and safe enough to start again. See also [do the work once](/schedules/run-once).
+
+The SDKs have no method of their own for schedules. Both use their general request call with the secret key.
+
+## A first job that does a piece
+
+This function marks at most 100 unpaid invoices as overdue. If more remain, the next run takes the next 100.
+
+```ts mark-overdue.ts
+export default async (req: Request, ctx: any) => {
+  const marked = await ctx.sql`
+    update invoices
+    set status = 'overdue'
+    where id in (
+      select id from invoices
+      where status = 'open' and due_at < now()
+      order by due_at, id
+      limit 100
+    )
+    returning id`;
+
+  const left = await ctx.sql`
+    select count(*)::int as n from invoices
+    where status = 'open' and due_at < now()`;
+
+  return { marked: marked.length, left: left[0].n };
+};
+```
+
+The `where` is what makes a second run safe. An invoice that is already `overdue` does not match. The `limit` is what keeps the run short.
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `mark-overdue`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `mark-overdue.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **SQL**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `mark-overdue` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`5m`). Press **Save**.
+  </Step>
+</Steps>
+
+```json
+{
+  "id": "01KDK4…",
+  "function": "mark-overdue",
+  "kind": "schedule",
+  "every": "5m",
+  "cron": null,
+  "timezone": "UTC",
+  "data": null,
+  "enabled": true,
+  "next_at": "2026-12-28T09:05:00Z",
+  "last_run": null
+}
+```
+
+Press **Run now**. A run that found work returns something like `{ "marked": 100, "left": 240 }`. The next run returns a smaller `left`. When `left` is 0, the work is done until new invoices fall due.
+
+## In Studio
+
+<Steps>
+  <Step title="Open the schedule">
+    Go to **Functions**, then **Schedules**, and press the schedule.
+  </Step>
+  <Step title="Run it now">
+    Press **Run now**. Open the run and read the summary. `marked` should be at most the batch size.
+  </Step>
+  <Step title="Look at how long it took">
+    A healthy piece finishes well under the timeout. If a run is close to 30 seconds, make the batch smaller.
+  </Step>
+  <Step title="Run it again">
+    Press **Run now** again. `left` should fall. If it stays the same, the job is not changing the rows it reads.
+  </Step>
+</Steps>
+
+## Why one run is not enough
+
+| Limit | Default | What happens if you ignore it |
+| --- | --- | --- |
+| Time of one function | 30 seconds | 504 `function_timeout`. The run is tried again |
+| Memory | 64 MB | 502 `function_crashed` |
+| Rows from one SQL statement | 10,000, or 8 MB | `too_large`. Ask for less, with `LIMIT` |
+| Time of one SQL statement | 15 seconds | 504 `too_slow` |
+| Answer kept on a queued run | 64 KB | A longer body is cut and stored as text |
+| Data of a queued job | 1 MB | 413 `too_large` |
+| Jobs waiting | 10,000 | `ctx.queue` answers `queue_full` |
+
+A longer `timeout` on the function can help a little. It cannot go past the server's `FUNCTIONS_TIMEOUT`, which is 30 seconds unless you change it on your own server. The way out is a smaller piece, not a larger number.
+
+## Do a batch, then stop
+
+Pick a batch that finishes in a few seconds, not in 29. Leave room for a slow mail service or a busy database.
+
+```ts
+const BATCH = 50;
+
+const rows = await ctx.sql`
+  select id, email from members
+  where welcomed_at is null
+  order by id
+  limit ${BATCH}`;
+```
+
+Return how many you did and how many remain. Then the history tells you whether the work is catching up.
+
+```ts
+return { did: rows.length, left: left[0].n };
+```
+
+If `did` is 0 and `left` is 0, there was nothing to do. If `did` is 0 and `left` is not 0, something is stuck: a claim that never clears, or a filter that never matches.
+
+## Ask what still needs work
+
+A cursor that says "last id I saw" can skip a row that arrived late, or a row whose write failed. Prefer a question about the rows themselves:
+
+```ts
+const rows = await ctx.sql`
+  select id from parcels
+  where delivered_at is not null and thanked_at is null
+  order by delivered_at, id
+  limit 40`;
+```
+
+A parcel that was thanked no longer matches. A parcel that arrived while the server was off still matches. The next run finds it without a cursor.
+
+Use a cursor only when the work is a scan of something that does not change state, such as copying rows to another service. Then store the cursor in a table, not in memory. The next run starts a new process. Memory is gone.
+
+## Keep a cursor in a table
+
+A table `job_cursors` holds one row for each named job.
+
+<Steps>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `job_cursors`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `name` (**Text (long)**, unique), `after_id` (**Text (long)**).
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+</Steps>
+
+```ts copy-batch.ts
+export default async (req: Request, ctx: any) => {
+  const held = await ctx.sql`
+    select after_id from job_cursors where name = 'copy-products'`;
+  const after = held[0]?.after_id ?? "";
+
+  const rows = await ctx.sql`
+    select id, sku, name from products
+    where id > ${after}
+    order by id
+    limit 80`;
+
+  if (!rows.length) {
+    await ctx.sql`
+      insert into job_cursors (name, after_id, updated_at)
+      values ('copy-products', '', now())
+      on conflict (name) do update set after_id = '', updated_at = now()`;
+    return { copied: 0, done: true };
+  }
+
+  for (const row of rows) {
+    await ctx.queue("copy-one", { id: row.id }, { key: `copy:${row.id}` });
+  }
+
+  const last = rows[rows.length - 1].id;
+  await ctx.sql`
+    insert into job_cursors (name, after_id, updated_at)
+    values ('copy-products', ${last}, now())
+    on conflict (name) do update
+      set after_id = ${last}, updated_at = now()`;
+
+  return { copied: rows.length, after: last, done: false };
+};
+```
+
+When the scan ends, the cursor is cleared so the next night starts at the beginning. If a copy fails, the small job throws and is tried again. The cursor still moves, because the queue holds the work. That is why each piece is a queued job with a key.
+
+## Hand each piece to the queue
+
+The schedule finds the work. The queue does it. One schedule run can hand out dozens of small jobs and finish in a second.
+
+```ts
+export default async (req: Request, ctx: any) => {
+  const rows = await ctx.sql`
+    select id from invoices
+    where status = 'open' and due_at < now()
+    order by due_at
+    limit 200`;
+
+  for (const row of rows) {
+    await ctx.queue("mark-one", { id: row.id }, { key: `overdue:${row.id}` });
+  }
+
+  return { handed_out: rows.length };
+};
+```
+
+`ctx.queue` needs the function to exist. The data is at most 1 MB. A key has 1 to 200 characters. With the same key, the same job is queued once while it is still there.
+
+If 10,000 function jobs are already waiting, `ctx.queue` fails with `queue_full`. Hand out fewer, or wait for the queue to drain. See [Queues](/queues/overview).
+
+The small job reads the row again. Between the hand-out and the run, staff may have marked the invoice by hand.
+
+```ts mark-one.ts
+export default async (req: Request, ctx: any) => {
+  const { id } = await req.json();
+  const marked = await ctx.sql`
+    update invoices
+    set status = 'overdue'
+    where id = ${id} and status = 'open' and due_at < now()
+    returning id`;
+  return { marked: marked.length };
+};
+```
+
+## Pace the queue with delay
+
+If each piece calls another service, do not start 200 of them in the same second. Give each a delay.
+
+```ts
+let i = 0;
+for (const row of rows) {
+  await ctx.queue(
+    "thank-one",
+    { parcel_id: row.id },
+    { key: `thank:${row.id}`, delay: i * 2 },
+  );
+  i += 1;
+}
+```
+
+`delay` is in seconds. The longest is 30 days. The first job starts now. The next starts two seconds later. See [Run later](/queues/delay) and [Order and pace](/queues/order).
+
+## Raise the timeout a little
+
+A function may ask for a timeout from 1 second up to the server limit.
+
+<Steps>
+  <Step title="Time limit">
+    This function wants `20 s`. Studio has no box for the time limit yet, so it stays at 30 s.
+  </Step>
+</Steps>
+
+A timeout of 20 is useful when the default 30 is more than you need, or when you want a slow run to fail fast. It does not let a run go past `FUNCTIONS_TIMEOUT`. On Cloud that limit is 30 seconds.
+
+## Keep SQL small
+
+One `ctx.sql` statement may return at most 10,000 rows or 8 MB. A statement may take 15 seconds. Always `LIMIT`. Always select the fields you need.
+
+```ts
+// Too much. This can hit too_large or too_slow
+const all = await ctx.sql`select * from events`;
+
+// A piece
+const page = await ctx.sql`
+  select id, kind, at from events
+  where processed_at is null
+  order by at, id
+  limit 100`;
+```
+
+Writes of many rows belong in batches too. The table API takes at most 1000 rows in one write. From a function, a loop of small updates is slower but easier to stop in the middle.
+
+## One run at a time
+
+When a time is due, and the last run of that schedule is still `waiting` or `running`, this time is skipped. `next_at` still moves forward.
+
+So a job that takes four minutes, on a schedule of every minute, does not pile up. The minutes in between are skipped. When the long run ends, the next due time starts.
+
+That is why a long run should still be split. A four minute run holds the schedule. Five short runs, each handing work to the queue, leave the clock free. See [late, missed and overlapping runs](/schedules/missed-and-overlap).
+
+Retries count as still going. A run that failed and is waiting 10 seconds for another try still blocks the next due time.
+
+## Write progress people can see
+
+A table `job_progress` lets a screen show how far last night got.
+
+<Steps>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `job_progress`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `name` (**Text (long)**, unique), `did` (**Integer**, default `0`), `left` (**Integer**, default `0`).
+  </Step>
+</Steps>
+
+```ts
+await ctx.sql`
+  insert into job_progress (name, did, left, updated_at)
+  values ('mark-overdue', ${marked.length}, ${left[0].n}, now())
+  on conflict (name) do update
+    set did = ${marked.length}, left = ${left[0].n}, updated_at = now()`;
+```
+
+The schedule's `data` can name the progress row, so one function can serve two jobs. See [send data with a schedule](/schedules/send-data).
+
+## Follow the runs
+
+<CodeGroup>
+```js JavaScript
+const { data } = await admin.http.request({
+  path: "/functions/v1/manage/runs",
+  query: { function: "mark-overdue", started_by: "schedule", per_page: 10 },
+});
+
+for (const run of data) {
+  const one = await admin.http.request({
+    path: `/functions/v1/manage/runs/${run.id}`,
+  });
+  console.log(one.created_at, one.duration_ms, one.result);
+}
+```
+
+```python Python
+answer = admin.request(
+    "GET",
+    "/functions/v1/manage/runs",
+    params={"function": "mark-overdue", "started_by": "schedule", "per_page": 10},
+)
+
+for run in answer["data"]:
+    one = admin.request("GET", f"/functions/v1/manage/runs/{run['id']}")
+    print(one["created_at"], one["duration_ms"], one["result"])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/runs?function=mark-overdue&started_by=schedule&per_page=10" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+```json
+{
+  "id": "01KDK5…",
+  "kind": "job",
+  "target": "mark-overdue",
+  "state": "done",
+  "started_by": "schedule",
+  "attempts": 1,
+  "max_attempts": 5,
+  "duration_ms": 84,
+  "result": { "status": 200, "body": { "marked": 100, "left": 240 } }
+}
+```
+
+If `duration_ms` is close to 30000, the batch is too big. If `left` does not fall across runs, the job is not changing the rows it reads.
+
+## Read progress from your app
+
+The table is closed to all but the secret key until you open it. A staff page should ask your server, and your server holds the key.
+
+<CodeGroup>
+```js JavaScript
+const row = await admin.from("job_progress").eq("name", "mark-overdue").first();
+console.log(row?.left);
+```
+
+```python Python
+row = admin.from_("job_progress").eq("name", "mark-overdue").first()
+print(row["left"] if row else None)
+```
+
+```bash HTTP
+curl -g "$PAWABASE_URL/rest/v1/job_progress?filter[name]=eq.mark-overdue&per_page=1" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+`.from("job_progress")` alone is not awaitable. Use `.list()`, a filter, or `.first()`. In Python the method is `from_`. `maybe_get` needs an id, so `.first()` after a filter is the usual way to read by name.
+
+## In React
+
+```jsx
+export function OverdueProgress({ left, did, at }) {
+  if (left == null) return <p>No run yet.</p>;
+  return (
+    <p>
+      Last piece marked {did}. {left} still open. Updated {at}.
+    </p>
+  );
+}
+```
+
+The React screen never holds the secret key. Your server reads `job_progress` and returns the three numbers.
+
+## In Next.js
+
+```ts
+// app/api/overdue-progress/route.ts
+import { createClient } from "@pawabase/client";
+
+const admin = createClient({
+  url: process.env.PAWABASE_URL!,
+  project: process.env.PAWABASE_PROJECT!,
+  apiKey: process.env.PAWABASE_SECRET_KEY!,
+});
+
+export async function GET() {
+  const row = await admin.from("job_progress").eq("name", "mark-overdue").first();
+  return Response.json(row ?? { did: 0, left: 0 });
+}
+```
+
+## In Node
+
+A script that runs until `left` is 0, without waiting for the clock:
+
+<Steps>
+  <Step title="Run it now">
+    Open `mark-overdue` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+```js
+async function wait(id) {
+  for (;;) {
+    const run = await admin.http.request({ path: `/functions/v1/manage/runs/${id}` });
+    if (run.state === "done" || run.state === "failed") return run;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+```
+
+**Run now** starts a run beside the clock. It does not move `next_at`. If a clock run is already going, this hand start can overlap it. The `where` on the update still keeps each invoice from being marked twice.
+
+## In FastAPI
+
+```python
+import os
+import httpx
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/internal/overdue-progress")
+def progress():
+    answer = httpx.get(
+        f"{os.environ['PAWABASE_URL']}/rest/v1/job_progress",
+        params={"filter[name]": "eq.mark-overdue", "per_page": 1},
+        headers={"apikey": os.environ["PAWABASE_SECRET_KEY"]},
+    )
+    answer.raise_for_status()
+    rows = answer.json()["data"]
+    return rows[0] if rows else {"did": 0, "left": 0}
+```
+
+HTTP filters need `-g` with curl, because `[` and `]` are special to the shell.
+
+## Options that change the size of a run
+
+| Option | Where | Effect |
+| --- | --- | --- |
+| `timeout` | The function | 1 second up to the server limit. Default is that limit |
+| `sql` | The function | Needed for `ctx.sql` |
+| `admin` | The function | Needed for `ctx.admin` |
+| `every` / `cron` | The schedule | How often a new piece starts |
+| `data` | The schedule | Batch size, table name, or a cursor name |
+| Queue `delay` | `ctx.queue` | Seconds to wait. 0 to 30 days |
+| Queue `key` | `ctx.queue` | Same piece queued once |
+| Queue `retries` | `ctx.queue` | Extra tries after the first. Default 4, most 20 |
+
+## A full example
+
+A library called Harbour Stacks sends a notice when a loan is two days from due. There can be thousands of loans. The morning schedule finds a batch and hands each loan to a small job.
+
+Tables:
+
+- `loans`: `id`, `member_email`, `title`, `due_on`, `notice_sent_at`
+- `job_progress`: as above
+
+```ts notice-loans.ts
+export default async (req: Request, ctx: any) => {
+  const given = (await req.json()) ?? {};
+  const batch = Number(given.batch ?? 80);
+
+  const loans = await ctx.sql`
+    select id from loans
+    where notice_sent_at is null
+      and due_on = (now() at time zone 'Africa/Lagos')::date + 2
+    order by id
+    limit ${batch}`;
+
+  let i = 0;
+  for (const loan of loans) {
+    await ctx.queue(
+      "notice-one",
+      { loan_id: loan.id },
+      { key: `notice:${loan.id}`, delay: i },
+    );
+    i += 1;
+  }
+
+  const left = await ctx.sql`
+    select count(*)::int as n from loans
+    where notice_sent_at is null
+      and due_on = (now() at time zone 'Africa/Lagos')::date + 2`;
+
+  await ctx.sql`
+    insert into job_progress (name, did, left, updated_at)
+    values ('notice-loans', ${loans.length}, ${left[0].n}, now())
+    on conflict (name) do update
+      set did = ${loans.length}, left = ${left[0].n}, updated_at = now()`;
+
+  return { handed_out: loans.length, left: left[0].n };
+};
+```
+
+```ts notice-one.ts
+export default async (req: Request, ctx: any) => {
+  const { loan_id } = await req.json();
+
+  const claimed = await ctx.sql`
+    update loans
+    set notice_sent_at = now()
+    where id = ${loan_id} and notice_sent_at is null
+    returning id, member_email, title, due_on`;
+
+  if (!claimed.length) return { skipped: true };
+
+  const loan = claimed[0];
+  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: loan.member_email,
+      subject: `Due soon: ${loan.title}`,
+      text: `Please return ${loan.title} by ${loan.due_on}.`,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!sent.ok) {
+    await ctx.sql`update loans set notice_sent_at = null where id = ${loan_id}`;
+    throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+  }
+
+  return { sent: true };
+};
+```
+
+Mail from a function goes to `/mail/v1/send` with `fetch`. Keep the secret key as a [value](/functions/secrets). `ctx.admin` cannot call `/mail`.
+
+<Steps>
+  <Step title="Save the variable">
+    Open **Functions**, then **Variables**. For `SERVER_KEY`, press **New variable**, give the name and your value, and press **Save**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `notice-one`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `notice-one.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data** and **SQL**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `notice-loans`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `notice-loans.ts` and press **Deploy**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `notice-loans` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **My own cron expression** `10 8 * * *`, time zone `Africa/Lagos`. Under **What it is given**, put `{"batch": 80}`. Press **Save**.
+  </Step>
+</Steps>
+
+Press **Run now**. The schedule run returns `{ "handed_out": 80, "left": 120 }` if 200 loans are due. The small jobs then send, one a second. A later **Run now** hands out the next 80. A loan that was already claimed is skipped.
+
+If 80 loans with a one second delay would still be waiting when the next morning comes, that is fine. The keys stop a second job for the same loan. The claim stops a second mail.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Time of one function | 30 seconds by default |
+| Memory | 64 MB |
+| SQL rows | 10,000, or 8 MB |
+| SQL time | 15 seconds |
+| Queue data | 1 MB |
+| Queue delay | 30 days |
+| Queue key | 1 to 200 characters |
+| Jobs waiting | 10,000 |
+| Tries of a schedule run | 5 in all |
+| History | 7 days, and 30 days if it failed |
+| Clock look | About once a second, 100 due schedules a look |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="504 function_timeout">
+    The run took longer than the timeout. Make the batch smaller, or hand each piece to the queue. Raising `timeout` only helps up to the server limit.
+  </Accordion>
+  <Accordion title="too_large from SQL">
+    One statement returned more than 10,000 rows or 8 MB. Add `LIMIT` and select fewer fields.
+  </Accordion>
+  <Accordion title="504 too_slow">
+    One SQL statement took more than 15 seconds. Narrow the `where`, add an index, or read fewer rows.
+  </Accordion>
+  <Accordion title="queue_full">
+    10,000 function jobs are already waiting. Hand out fewer per run, and let the queue drain.
+  </Accordion>
+  <Accordion title="left stays the same">
+    The job reads rows it never updates, or the small jobs fail before they write. Open a failed run and read the error.
+  </Accordion>
+  <Accordion title="The schedule skipped a time">
+    The last run was still waiting or running. Split the work so each run finishes sooner. See [late, missed and overlapping runs](/schedules/missed-and-overlap).
+  </Accordion>
+  <Accordion title="Mail said 401">
+    `SERVER_KEY` is missing or is a publishable key. It has to start with `pb_sk_`.
+  </Accordion>
+  <Accordion title="Cannot destructure property of null">
+    The schedule has no `data`. Write `(await req.json()) ?? {}`.
+  </Accordion>
+  <Accordion title="502 function_crashed">
+    The run asked for more than 64 MB. Do not load every row into memory. Read a batch.
+  </Accordion>
+  <Accordion title="invalid_timeout">
+    `timeout` must be from 1 to the server limit. A larger number is refused.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Do the work once" icon="/icons/check.svg" href="/schedules/run-once">
+    Safe when a run happens again.
+  </Card>
+  <Card title="When a run fails" icon="/icons/schedule.svg" href="/schedules/failures">
+    See it, hear about it, try again.
+  </Card>
+  <Card title="Limits" icon="/icons/functions.svg" href="/schedules/limits">
+    How many, how often and how long.
+  </Card>
+  <Card title="From a function" icon="/icons/queue.svg" href="/queues/from-a-function">
+    Hand over the slow part.
+  </Card>
+</CardGroup>

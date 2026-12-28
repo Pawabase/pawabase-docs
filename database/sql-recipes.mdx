@@ -1,0 +1,663 @@
+---
+title: "SQL to copy"
+description: "Reports, gaps, rankings and clean-ups."
+---
+
+Queries for questions that come up in nearly every app. Copy one, change the names, and run it. Each says what it is good for and what to look out for.
+
+Open **Database** in Studio, then the **SQL editor**, paste, and press **Run**. A query that only reads cannot break anything. Those that change rows are marked, and need **Allow writes**.
+
+All of them use the tables of a small shop:
+
+| Table | Fields |
+| --- | --- |
+| `people` | `id`, `name`, `email`, `city`, `created_at` |
+| `products` | `id`, `name`, `category`, `price`, `stock` |
+| `orders` | `id`, `owner_id`, `total`, `status`, `created_at` |
+| `order_lines` | `id`, `order_id`, `product_id`, `quantity`, `price` |
+
+`owner_id` is the `id` of the person in `people`. If you are new to the editor, read [SQL](/database/sql) first.
+
+## Use one in your app
+
+Your app cannot send SQL, and that is how it should be. Put the query in a [function](/functions/sql), and the app calls that:
+
+```ts sales-by-month.ts
+export default async (req, ctx) => {
+  const { months = 12 } = await req.json().catch(() => ({}));
+  return ctx.sql`
+    select to_char(date_trunc('month', created_at), 'YYYY-MM') as month,
+           count(*)::int as orders,
+           sum(total)::float8 as total
+    from orders
+    where status = 'paid'
+      and created_at >= date_trunc('month', now()) - (${months}::int - 1) * interval '1 month'
+    group by 1
+    order by 1`;
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const months = await pawabase.functions.call("sales-by-month", { months: 6 });
+```
+
+```python Python
+months = pawabase.functions.call("sales-by-month", {"months": 6})
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/sales-by-month" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{ "months": 6 }'
+```
+</CodeGroup>
+
+Switch on **SQL** on the **Settings** tab of the function, and decide there who can call it. SQL sees every row, whatever your rules say.
+
+For a count in a function, write `::int`, and for a sum `::float8`. Without that, large numbers arrive as text.
+
+## Sales
+
+### This month against the last
+
+Up to the same day of the month. Comparing half of December with all of November makes every December look bad.
+
+```sql
+select
+  sum(total) filter (where created_at >= date_trunc('month', now())) as this_month,
+  sum(total) filter (
+    where created_at < date_trunc('month', now())
+      and created_at < now() - interval '1 month'
+  ) as last_month
+from orders
+where status = 'paid'
+  and created_at >= date_trunc('month', now()) - interval '1 month';
+```
+
+### Each month, and how much it grew
+
+`lag` looks at the row before. The first month has none, so its growth is empty.
+
+```sql
+with months as (
+  select date_trunc('month', created_at)::date as month, sum(total) as total
+  from orders
+  where status = 'paid'
+  group by 1
+)
+select month, total,
+       round(100.0 * (total - lag(total) over w) / nullif(lag(total) over w, 0), 1) as grew_percent
+from months
+window w as (order by month)
+order by month desc;
+```
+
+A month without any order is not in the list, and then the one after it is compared with an older one. [Fill the gaps](#every-month-is-there) first if that can happen.
+
+### The total so far
+
+For a line that climbs through the year:
+
+```sql
+select day, total, sum(total) over (order by day) as so_far
+from (
+  select created_at::date as day, sum(total) as total
+  from orders
+  where status = 'paid' and created_at >= date_trunc('year', now())
+  group by 1
+) days
+order by day;
+```
+
+### An average over seven days
+
+Weekends make a daily line jump up and down. This makes it smooth:
+
+```sql
+select day, orders,
+       round(avg(orders) over (order by day rows between 6 preceding and current row), 1) as over_seven_days
+from (
+  select d::date as day, count(o.id) as orders
+  from generate_series(current_date - 60, current_date, interval '1 day') d
+  left join orders o on o.created_at >= d and o.created_at < d + interval '1 day'
+  group by d
+) days
+order by day;
+```
+
+### Which hour, which day
+
+When to have more people in the shop:
+
+```sql
+select extract(isodow from created_at at time zone 'Africa/Lagos')::int as weekday,
+       extract(hour from created_at at time zone 'Africa/Lagos')::int as hour,
+       count(*) as orders
+from orders
+where created_at >= now() - interval '90 days'
+group by 1, 2
+order by 3 desc
+limit 10;
+```
+
+Monday is 1 and Sunday is 7.
+
+### One column for each status
+
+Turn rows into columns, for a table people read:
+
+```sql
+select date_trunc('week', created_at)::date as week,
+       count(*) filter (where status = 'new') as new,
+       count(*) filter (where status = 'paid') as paid,
+       count(*) filter (where status = 'cancelled') as cancelled,
+       count(*) as together
+from orders
+group by 1
+order by 1 desc;
+```
+
+### Small, middle and large orders
+
+```sql
+select case
+         when total < 10000 then '1. up to 10,000'
+         when total < 50000 then '2. 10,000 to 50,000'
+         else '3. more'
+       end as size,
+       count(*) as orders,
+       sum(total) as total
+from orders
+where status = 'paid'
+group by 1
+order by 1;
+```
+
+The digits in front keep them in the right order.
+
+### The middle, not the average
+
+One huge order pulls the average up. Half of the orders are below the median:
+
+```sql
+select round(avg(total)) as average,
+       percentile_cont(0.5) within group (order by total) as median,
+       percentile_cont(0.9) within group (order by total) as nine_of_ten_below
+from orders
+where status = 'paid';
+```
+
+## Products
+
+### Best three of every category
+
+`row_number` counts anew in each category:
+
+```sql
+select category, place, name, sold
+from (
+  select p.category, p.name, sum(l.quantity) as sold,
+         row_number() over (partition by p.category order by sum(l.quantity) desc, p.name) as place
+  from products p
+  join order_lines l on l.product_id = p.id
+  group by p.id, p.category, p.name
+) ranked
+where place <= 3
+order by category, place;
+```
+
+To give two products with the same number the same place, use `rank()` instead of `row_number()`.
+
+### Bought together
+
+People who took the first also took the second:
+
+```sql
+select a.name as one, b.name as other, count(*) as times
+from order_lines x
+join order_lines y on y.order_id = x.order_id and y.product_id > x.product_id
+join products a on a.id = x.product_id
+join products b on b.id = y.product_id
+group by a.id, a.name, b.id, b.name
+having count(*) >= 2
+order by times desc
+limit 20;
+```
+
+`>` and not `<>`, or every pair is there twice.
+
+### How long the stock will last
+
+At the pace of the last 30 days:
+
+```sql
+select p.name, p.stock, sold.per_day,
+       floor(p.stock / nullif(sold.per_day, 0)) as days_left
+from products p
+join (
+  select l.product_id, round(sum(l.quantity) / 30.0, 2) as per_day
+  from order_lines l
+  join orders o on o.id = l.order_id
+  where o.created_at >= now() - interval '30 days' and o.status <> 'cancelled'
+  group by l.product_id
+) sold on sold.product_id = p.id
+order by days_left
+limit 20;
+```
+
+### What nobody buys
+
+```sql
+select p.name, p.stock, p.price * p.stock as money_on_the_shelf
+from products p
+where p.stock > 0
+  and not exists (
+    select 1 from order_lines l
+    join orders o on o.id = l.order_id
+    where l.product_id = p.id and o.created_at >= now() - interval '180 days'
+  )
+order by money_on_the_shelf desc;
+```
+
+## People
+
+### Who buys most
+
+```sql
+select p.name, p.email, count(o.id) as orders, sum(o.total) as total, max(o.created_at)::date as last_order
+from people p
+join orders o on o.owner_id = p.id
+where o.status = 'paid'
+group by p.id, p.name, p.email
+order by total desc
+limit 20;
+```
+
+### Who has not come back
+
+They ordered at least twice, and not for two months:
+
+```sql
+select p.name, p.email, count(*) as orders, max(o.created_at)::date as last_order
+from people p
+join orders o on o.owner_id = p.id
+where o.status = 'paid'
+group by p.id, p.name, p.email
+having count(*) >= 2 and max(o.created_at) < now() - interval '60 days'
+order by last_order desc;
+```
+
+### New and returning
+
+For each month, how many bought for the first time:
+
+```sql
+with firsts as (
+  select owner_id, min(created_at) as first_order from orders where status = 'paid' group by owner_id
+)
+select date_trunc('month', o.created_at)::date as month,
+       count(distinct o.owner_id) filter (
+         where date_trunc('month', f.first_order) = date_trunc('month', o.created_at)
+       ) as first_time,
+       count(distinct o.owner_id) filter (
+         where date_trunc('month', f.first_order) < date_trunc('month', o.created_at)
+       ) as came_back
+from orders o
+join firsts f on f.owner_id = o.owner_id
+where o.status = 'paid'
+group by 1
+order by 1;
+```
+
+### Do they stay?
+
+Of those who first bought in a month, how many bought again one, two and three months later:
+
+```sql
+with firsts as (
+  select owner_id, date_trunc('month', min(created_at)) as began
+  from orders where status = 'paid' group by owner_id
+), active as (
+  select distinct o.owner_id, f.began,
+         (extract(year from age(date_trunc('month', o.created_at), f.began)) * 12
+          + extract(month from age(date_trunc('month', o.created_at), f.began)))::int as after
+  from orders o join firsts f using (owner_id)
+  where o.status = 'paid'
+)
+select began::date as began,
+       count(*) filter (where after = 0) as people,
+       count(*) filter (where after = 1) as after_one,
+       count(*) filter (where after = 2) as after_two,
+       count(*) filter (where after = 3) as after_three
+from active
+group by began
+order by began;
+```
+
+Read it from left to right: 40 people began in September, 14 of them bought in October, 9 in November.
+
+### From looking to paying
+
+How many get from one step to the next:
+
+```sql
+select count(distinct p.id) as signed_up,
+       count(distinct o.owner_id) as ordered,
+       count(distinct o.owner_id) filter (where o.status = 'paid') as paid
+from people p
+left join orders o on o.owner_id = p.id
+where p.created_at >= now() - interval '30 days';
+```
+
+## Gaps
+
+### Every month is there
+
+```sql
+select m::date as month, coalesce(sum(o.total), 0) as total
+from generate_series(
+       date_trunc('month', now()) - interval '11 months',
+       date_trunc('month', now()),
+       interval '1 month'
+     ) m
+left join orders o
+  on o.created_at >= m and o.created_at < m + interval '1 month' and o.status = 'paid'
+group by m
+order by m;
+```
+
+The condition on `status` belongs to the `left join`. In a `where` it would throw the empty months out again.
+
+### Numbers that are missing
+
+An invoice number that was skipped:
+
+```sql
+select n as missing
+from generate_series(
+       (select min(number) from invoices),
+       (select max(number) from invoices)
+     ) n
+where not exists (select 1 from invoices i where i.number = n);
+```
+
+### Long silences
+
+Between which two orders was there nothing for more than a day?
+
+```sql
+select before, created_at as after, created_at - before as silence
+from (
+  select created_at, lag(created_at) over (order by created_at) as before from orders
+) o
+where created_at - before > interval '1 day'
+order by silence desc;
+```
+
+If a payment or a webhook was broken last month, you see it here.
+
+### Days in a row
+
+The longest streak of each person, for a learning app or a gym. Days that follow each other give the same date when you take their place away:
+
+```sql
+with days as (
+  select distinct owner_id, created_at::date as day from orders
+), groups as (
+  select owner_id, day, day - (row_number() over (partition by owner_id order by day))::int as streak
+  from days
+), lengths as (
+  select owner_id, count(*) as days_in_a_row, min(day) as from_day, max(day) as to_day
+  from groups
+  group by owner_id, streak
+)
+select distinct on (owner_id) owner_id, days_in_a_row, from_day, to_day
+from lengths
+order by owner_id, days_in_a_row desc;
+```
+
+## Words and lists
+
+### All tags and how often
+
+For a [list field](/database/lists) `tags`:
+
+```sql
+select tag, count(*) as articles
+from articles, jsonb_array_elements_text(tags) as tag
+group by tag
+order by articles desc, tag;
+```
+
+If `tags` is a real Postgres array, use `unnest(tags)`.
+
+### Several rows in one text
+
+```sql
+select o.id, o.total,
+       string_agg(p.name || ' × ' || l.quantity, ', ' order by p.name) as what
+from orders o
+join order_lines l on l.order_id = o.id
+join products p on p.id = l.product_id
+group by o.id, o.total
+order by o.created_at desc
+limit 20;
+```
+
+### A row with its lines, as JSON
+
+What an app wants to have in one piece:
+
+```sql
+select o.id, o.status, o.total,
+       (select json_agg(json_build_object('product', p.name, 'quantity', l.quantity) order by p.name)
+        from order_lines l join products p on p.id = l.product_id
+        where l.order_id = o.id) as lines
+from orders o
+order by o.created_at desc
+limit 20;
+```
+
+In a function, `lines` arrives as a list of objects and not as text.
+
+### The part after the @
+
+```sql
+select split_part(lower(email), '@', 2) as domain, count(*) as people
+from people
+group by 1
+order by 2 desc
+limit 20;
+```
+
+## Clean up
+
+These change rows. Run the `select` first and look at it. Then switch on **Allow writes**.
+
+### Spaces and capitals
+
+```sql
+select id, email from people where email <> lower(trim(email));
+```
+
+```sql
+update people set email = lower(trim(email)) where email <> lower(trim(email));
+```
+
+If `email` is unique and two rows become the same, the whole update is refused, and nothing has changed. Merge them first.
+
+### Merge doubles
+
+Keep the oldest person of each address, move the orders of the others to them, and delete the others. In one statement, so that no order is ever without its person:
+
+```sql
+with pairs as (
+  select id, first_value(id) over (partition by lower(email) order by created_at, id) as keep
+  from people
+), moved as (
+  update orders o set owner_id = p.keep
+  from pairs p
+  where o.owner_id = p.id and p.id <> p.keep
+)
+delete from people
+using pairs p
+where people.id = p.id and p.id <> p.keep;
+```
+
+If `orders` has a real link to `people`, do it in two steps: first the update, then the delete. In one statement the database checks the link before it sees the move.
+
+### Lines that lost their order
+
+```sql
+select count(*) from order_lines l
+where not exists (select 1 from orders o where o.id = l.order_id);
+```
+
+```sql
+delete from order_lines l
+where not exists (select 1 from orders o where o.id = l.order_id);
+```
+
+A [relation](/database/one-to-many) keeps this from ever happening again.
+
+### Old rows, a piece at a time
+
+A delete of millions holds up the table and is stopped after 30 seconds. Take some at a time and run it until it says `0`:
+
+```sql
+delete from visits
+where id in (
+  select id from visits
+  where created_at < now() - interval '90 days'
+  limit 10000
+);
+```
+
+To do that every night by itself, see [Clean up every night](/schedules/build-cleanup).
+
+### Raise the prices
+
+By ten percent, to full hundreds, in one category:
+
+```sql
+select name, price, (round(price * 1.1 / 100) * 100)::bigint as new_price
+from products where category = 'bags';
+```
+
+```sql
+update products set price = (round(price * 1.1 / 100) * 100)::bigint
+where category = 'bags';
+```
+
+Running it twice raises them twice. Note the old prices first, or have a [history](/database/history).
+
+## About the database itself
+
+### How large the tables are
+
+```sql
+select relname as table_name,
+       n_live_tup as about_so_many_rows,
+       pg_size_pretty(pg_total_relation_size(relid)) as size
+from pg_stat_user_tables
+where schemaname = 'public'
+order by pg_total_relation_size(relid) desc;
+```
+
+The number of rows is an estimate, and it is instant. `count(*)` on a large table is exact and slow.
+
+### Which fields are always empty
+
+For one table, how much of each field is filled:
+
+```sql
+select attname as field,
+       round((100 * (1 - null_frac))::numeric, 1) as filled_percent,
+       n_distinct as different_values
+from pg_stats
+where schemaname = 'public' and tablename = 'orders'
+order by filled_percent;
+```
+
+It comes from the last time the database took stock. Run `analyze orders;` with **Allow writes** on for fresh numbers. A negative number of different values is a share of all rows: `-1` means that every row has another one.
+
+### What runs right now
+
+```sql
+select pid, now() - query_start as since, state, left(query, 80) as query
+from pg_stat_activity
+where datname = current_database() and state <> 'idle' and pid <> pg_backend_pid()
+order by query_start;
+```
+
+If something has been running for minutes and holds others up, look at [Slow requests](/monitor/slow).
+
+## Before you trust a number
+
+| Look at | Because |
+| --- | --- |
+| Joins that multiply | One order with three lines is three rows. `sum(o.total)` then counts it three times. Sum in one table first, and join afterwards |
+| Empty values | `status <> 'paid'` leaves out rows without a status. Write `is distinct from` to keep them |
+| Whose day | `created_at::date` is a day in UTC. See [Filter by date](/database/dates-in-filters) |
+| Whole numbers | `1 / 2` is `0`. Write `1.0 / 2` |
+| Dividing by nothing | `nullif(x, 0)` gives an empty value instead of an error |
+
+The first one is the most common wrong number in all reports. This is wrong:
+
+```sql
+select sum(o.total) from orders o join order_lines l on l.order_id = o.id;
+```
+
+and this is right:
+
+```sql
+select sum(total) from orders;
+```
+
+## Limits
+
+| What | In Studio | In a function |
+| --- | --- | --- |
+| Rows that come back | 1,000 | 10,000 |
+| Time | 30 seconds | 15 seconds |
+| Changes | With **Allow writes** | Yes |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="column must appear in the GROUP BY clause">
+    **Why:** you show a field that can have several values in one group.
+
+    **What to do:** add it to `group by`, or say which one you want, with `max(…)` or `min(…)`.
+  </Accordion>
+  <Accordion title="operator does not exist: uuid = text">
+    **Why:** the two sides are of different kinds.
+
+    **What to do:** write `id::text` on one side, or `'…'::uuid` on the other.
+  </Accordion>
+  <Accordion title="relation does not exist">
+    **Why:** no table has that name. Names in SQL are in small letters, unless you put them in double quotes.
+
+    **What to do:** press the table in the list on the left. It writes the name as it is.
+  </Accordion>
+  <Accordion title="Nothing was changed">
+    **Why:** **Allow writes** is off.
+
+    **What to do:** switch it on, and look at the `where` once more before you run it.
+  </Accordion>
+  <Accordion title="It is stopped after 30 seconds">
+    **Why:** it reads too much.
+
+    **What to do:** ask for a shorter time, press **Explain**, and see whether an [index](/database/indexes) is missing.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="SQL" icon="/icons/sql.svg" href="/database/sql">The editor, what comes back, and what SQL can do.</Card>
+  <Card title="SQL in functions" icon="/icons/functions.svg" href="/functions/sql">Let your app use a query.</Card>
+  <Card title="Numbers for a dashboard" icon="/icons/table.svg" href="/database/dashboard-numbers">Put them on a page with a chart.</Card>
+  <Card title="Weekly report" icon="/icons/schedule.svg" href="/functions/build-report">Send them by mail.</Card>
+</CardGroup>

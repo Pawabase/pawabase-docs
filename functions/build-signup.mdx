@@ -1,0 +1,236 @@
+---
+title: "Tutorial: a sign-up with a check"
+description: "A form that is safe to publish."
+---
+
+A waiting list, a contact form, a newsletter box: all are forms anyone can post to. Within days of going live, scripts find them and fill your table with rubbish. This tutorial builds a form that keeps them out: it checks the input, asks for a confirmation by mail, limits how often one address or one network can try, and never reveals who is already on the list.
+
+## The design
+
+```text
+form ─▶ join (anyone) ─▶ checks ─▶ row "pending" ─▶ mail with a link
+link ─▶ confirm (anyone) ─▶ row "confirmed"
+```
+
+## 1. Table
+
+<Steps>
+  <Step title="subscribers">
+    **Database** → **Create table** `subscribers`: `email` (**Email**, required, unique), `state` (**Choice**: `pending`, `confirmed`, `left`, default `pending`), `token` (**Text (short)**), `token_until` (**Date & time**), `source` (**Text (short)**).
+  </Step>
+  <Step title="Access">
+    **Private: secret keys and Studio only**. The form never writes to the table itself.
+  </Step>
+</Steps>
+
+## 2. The join function
+
+**Functions** → **New function** `join`, **Anyone**. Turn on **SQL**. Variables: `PAWABASE_URL`, `PAWABASE_SECRET_KEY`, `SITE_URL`.
+
+```ts join.ts
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+async function limited(ctx, key, max, ttl) {
+  const n = (await ctx.cache.get(key)) ?? 0;
+  if (n >= max) return true;
+  await ctx.cache.set(key, n + 1, { ttl });
+  return false;
+}
+
+export default async (req, ctx) => {
+  const body = await req.json().catch(() => ({}));
+  const email = String(body.email ?? "").trim().toLowerCase();
+  const answer = { message: "Check your mail to finish." };
+
+  // a field people never see and bots fill in
+  if (body.website) return answer;
+
+  if (email.length > 254 || !EMAIL.test(email)) {
+    return Response.json({ error: "Enter a real email address." }, { status: 422 });
+  }
+
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "unknown";
+  if (await limited(ctx, `join-ip:${ip}`, 10, 3600)) return answer;
+  if (await limited(ctx, `join-mail:${email}`, 3, 3600)) return answer;
+
+  const token = crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+  const [row] = await ctx.sql`
+    insert into subscribers (id, email, state, token, token_until, source)
+    values (gen_random_uuid()::text, ${email}, 'pending', ${token}, now() + interval '2 days', ${String(body.source ?? "").slice(0, 40)})
+    on conflict (email) do update
+      set token = excluded.token, token_until = excluded.token_until
+      where subscribers.state <> 'confirmed'
+    returning id::text`;
+
+  if (row) {
+    await ctx.queue("send-confirm", { email, token }, { key: `confirm:${token}` });
+  }
+  return answer;
+};
+```
+
+The answer is the same whether the address is new, already confirmed or blocked. A stranger cannot use your form to find out who is on your list.
+
+## 3. The mail
+
+```ts send-confirm.ts
+export default async (req, ctx) => {
+  const { email, token } = await req.json();
+  const link = `${ctx.env.SITE_URL}/confirm?token=${token}`;
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: email,
+      subject: "Confirm your address",
+      text: `Press to confirm: ${link}\nIf you did not ask, ignore this.`,
+    }),
+  });
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+  return { sent: true };
+};
+```
+
+Keep `send-confirm` closed to people: give it a role nobody has in **Settings** → **Access**.
+
+## 4. Confirm
+
+`confirm`, **Anyone**, **SQL** on.
+
+```ts confirm.ts
+export default async (req, ctx) => {
+  const { token } = await req.json().catch(() => ({}));
+  if (typeof token !== "string" || token.length < 32) {
+    return Response.json({ error: "Bad link." }, { status: 422 });
+  }
+  const [row] = await ctx.sql`
+    update subscribers set state = 'confirmed', token = null, token_until = null
+    where token = ${token} and token_until > now()
+    returning email`;
+  if (!row) return Response.json({ error: "This link has expired." }, { status: 410 });
+  return { confirmed: true };
+};
+```
+
+Use a button on your page that calls `confirm`, rather than confirming on page load: mail scanners open every link.
+
+## 5. The form
+
+<CodeGroup>
+```html HTML
+<form id="join">
+  <input name="email" type="email" required placeholder="you@example.com">
+  <input name="website" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px">
+  <button>Join</button>
+  <p id="said"></p>
+</form>
+```
+
+```js JavaScript
+document.querySelector("#join").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target));
+  try {
+    const out = await pawabase.functions.call("join", { ...data, source: "home" });
+    document.querySelector("#said").textContent = out.message;
+  } catch (error) {
+    document.querySelector("#said").textContent = error.message;
+  }
+});
+```
+
+```python Python
+out = pawabase.functions.call("join", {"email": "you@example.com", "source": "api"})
+print(out["message"])
+```
+</CodeGroup>
+
+The public key in the page is fine: the function decides what it can do.
+
+## 6. A stronger check
+
+A hidden field stops simple bots. For serious attacks, turn on the project's bot protection for the form (see [security](/functions/security)) and check its pass inside `join` before anything else.
+
+## 7. Leaving
+
+Every mail should have a way out. Put a link with a token in each mail, and a `leave` function:
+
+```ts leave.ts
+export default async (req, ctx) => {
+  const { token } = await req.json();
+  await ctx.sql`update subscribers set state = 'left' where token = ${token}`;
+  return { left: true };
+};
+```
+
+Always answer the same, found or not.
+
+## 8. Clean up
+
+Pending rows older than a week are noise. In [a nightly clean-up](/schedules/build-cleanup):
+
+```sql
+delete from subscribers where state = 'pending' and created_at < now() - interval '7 days';
+```
+
+## Test it
+
+<Steps>
+  <Step title="A good address">
+    Join with your own. Press the link.
+  </Step>
+  <Step title="A bad one">
+    Send `nobody`. Expect 422.
+  </Step>
+  <Step title="The hidden field">
+    Send `website: "x"`. The row is not made.
+  </Step>
+  <Step title="Many times">
+    Send eleven times from one machine. The eleventh writes nothing.
+  </Step>
+  <Step title="Twice confirmed">
+    Use the link again. Expect 410.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Per network | 10 an hour here |
+| Per address | 3 an hour |
+| Link | 2 days |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="No mail arrives">
+    **Why:** no provider, or the limit was reached.
+
+    **What to do:** check **Mail** and the run log.
+  </Accordion>
+  <Accordion title="Everyone shares one address">
+    **Why:** `x-forwarded-for` is empty behind your proxy.
+
+    **What to do:** check what headers reach the function, and the trusted proxies setting.
+  </Accordion>
+  <Accordion title="Links open twice">
+    **Why:** a mail scanner.
+
+    **What to do:** ask for a button press.
+  </Accordion>
+  <Accordion title="The form says CORS">
+    **Why:** the site is not allowed.
+
+    **What to do:** see [browsers and CORS](/functions/cors-and-browsers).
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="A small API" icon="/icons/functions.svg" href="/functions/build-api">Several paths.</Card>
+  <Card title="Safe functions" icon="/icons/rules.svg" href="/functions/security">The checks.</Card>
+  <Card title="Newsletter" icon="/icons/mail.svg" href="/mail/build-newsletter">Send to the list.</Card>
+  <Card title="Spam" icon="/icons/mail.svg" href="/mail/spam">Stay out of the folder.</Card>
+</CardGroup>

@@ -1,0 +1,680 @@
+---
+title: "Order and pace"
+description: "Go easy on a slow service."
+---
+
+A mail service, a warehouse API, a model that labels rows: each has a pace it can take. If you queue a thousand jobs at once, Pawabase will start as many as it has room for, and the other service will start to refuse.
+
+Pawabase does not give a job a private lane or a rate of its own. Order and pace are things you write: one job after another, a delay between pieces, a small batch in each try.
+
+This page is about going easy on a slow service, and about keeping work in the order you need. [How fast jobs start](/queues/speed) is about Pawabase itself. [Add many jobs](/queues/many) is about putting work in. [Run later](/queues/delay) is about waiting first.
+
+## A first paced chain
+
+One job sends a small batch, then queues the next piece with a short delay.
+
+```ts send-batch.ts
+const SIZE = 20;
+
+export default async (req: Request, ctx: any) => {
+  const { campaign_id, after = "" } = await req.json();
+
+  const people = await ctx.sql`
+    select id, email from subscribers
+    where campaign_id = ${campaign_id} and id::text > ${after}
+    order by id::text limit ${SIZE}`;
+
+  if (!people.length) return { finished: true };
+
+  for (const person of people) {
+    const sent = await fetch(ctx.env.PAWABASE_URL + "/mail/v1/send", {
+      method: "POST",
+      headers: {
+        apikey: ctx.env.PAWABASE_SECRET_KEY,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        to: person.email,
+        subject: "This week at the shop",
+        text: "New titles are on the shelf.",
+      }),
+    });
+    if (sent.status === 429) throw new Error("Mail asked us to slow down");
+    if (!sent.ok) throw new Error(`Mail said ${sent.status}`);
+  }
+
+  const last = people.at(-1).id;
+  await ctx.queue(
+    "send-batch",
+    { campaign_id, after: last },
+    { delay: 2, key: `${campaign_id}:${last}` },
+  );
+};
+```
+
+Start the chain once:
+
+<CodeGroup>
+```js JavaScript
+await pawabase.functions.queue("send-batch", { campaign_id }, { key: campaign_id });
+```
+
+```python Python
+pawabase.functions.queue("send-batch", {"campaign_id": campaign_id}, key=campaign_id)
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/send-batch?queue=1&key=$CAMPAIGN_ID" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{ "campaign_id": "c1" }'
+```
+</CodeGroup>
+
+The queue answers `202`:
+
+```json
+{ "id": "01KDJ7…" }
+```
+
+Twenty letters go out, then the next job waits two seconds. The mail service sees a steady pace, not a flood.
+
+Mail from a function uses `fetch` to `/mail/v1/send` with the secret key kept as a value.
+
+## In Studio
+
+<Steps>
+  <Step title="Watch the pace">
+    Open **Functions**, then **Runs**. A paced chain shows one job, then another a few seconds later. A flood shows hundreds of jobs waiting or running at once.
+  </Step>
+  <Step title="Look at failures">
+    Filter **Failed**. A slow service that was hit too hard often fails with 429 or 503. Those jobs retry, which adds more load.
+  </Step>
+  <Step title="Stop a flood">
+    If a loop queued too much, cancel waiting jobs. Fix the function so it queues one next piece, not a thousand at once.
+  </Step>
+  <Step title="Replay slowly">
+    After a fix, replay failed jobs. If the service is still fragile, replay a few, wait, then replay more.
+  </Step>
+</Steps>
+
+## There is one queue
+
+All function jobs share one queue in the project. There is no setting that says "this function runs one at a time" or "this function may send ten a second".
+
+What Pawabase does:
+
+- Jobs that are due are taken in due-time order
+- Several jobs run side by side, up to the worker's room
+- A job that is not due yet waits
+- A retry waits for its backoff
+
+What you do:
+
+- Queue fewer jobs at once
+- Put a delay on the next piece
+- Do a small batch inside one job
+- Stop when the other service says 429
+
+## Due time is the order
+
+A job with `delay: 0` is due now. A job with `delay: 2` is due in two seconds. The worker takes due jobs by `due_at`, oldest due first.
+
+That is not a promise that job A finishes before job B starts. Two jobs that are both due can run at the same time.
+
+If B must not start until A has finished, B should be queued **by A**, at the end of A's work. Do not queue both at the start and hope.
+
+```ts
+// A finishes, then starts B
+await ctx.queue("step-b", { order_id });
+```
+
+See [Build: an order in steps](/queues/build-steps).
+
+## One after another
+
+A chain is the usual pace. Each job does a piece and queues the next.
+
+```ts
+const last = rows.at(-1).id;
+await ctx.queue("copy-page", { after: last }, { key: `copy:${last}` });
+```
+
+The key stops a retry of this piece from starting two chains. See [The same job once](/queues/keys).
+
+A chain is slower than a flood, and kinder. If piece 80 fails, pieces 1 to 79 stay done.
+
+Remember the last id, not a page number. Rows added meanwhile move pages. An id does not move.
+
+## A delay between pieces
+
+`delay` is seconds, up to 30 days.
+
+```ts
+await ctx.queue("send-batch", { campaign_id, after: last }, { delay: 2 });
+```
+
+<CodeGroup>
+```js JavaScript
+await pawabase.functions.queue(
+  "send-batch",
+  { campaign_id, after: last },
+  { delay: 2 },
+);
+```
+
+```python Python
+pawabase.functions.queue(
+    "send-batch",
+    {"campaign_id": campaign_id, "after": last},
+    delay=2,
+)
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/send-batch?queue=1&delay=2" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{ "campaign_id": "c1", "after": "s80" }'
+```
+</CodeGroup>
+
+Two seconds between batches of twenty is about ten letters a second, plus the time the sends take. Measure the other service and pick a delay that keeps 429 rare.
+
+A delay of 0 is fine when the other service is yours and fast. A delay is for someone else's limit.
+
+## A small batch in one try
+
+One job may send twenty letters if twenty fit in 30 seconds. That is often better than twenty jobs, because twenty jobs can start together.
+
+```ts
+for (const person of people) {
+  await sendOne(person, ctx);
+}
+```
+
+If the batch is too big, the try runs out of time and the whole batch is tried again. Keep the batch small enough to finish with room to spare. Ten seconds of work in a 30 second try is a good aim when the other service is slow.
+
+Throw on failure so the try is retried. Make each send safe to run twice, because a retry will send the batch again. See [Safe to run twice](/queues/run-once).
+
+## Do not fan out a thousand jobs
+
+This starts a thousand jobs that are all due now:
+
+```ts
+for (const person of people) {
+  await ctx.queue("send-one", { id: person.id });
+}
+```
+
+Pawabase will run as many as it can at once. The mail service will see a spike.
+
+Fan out only when:
+
+- Each job is independent
+- The other service can take the load
+- You have a key so a retry does not double the fan out
+- The count is modest, tens rather than thousands
+
+For a thousand letters, chain batches.
+
+## When the other service says 429
+
+Read the status. A 429 means slow down. Throw so Pawabase retries after the backoff. The backoff is already a pause: 10 seconds, then 30, then 2 minutes.
+
+```ts
+if (sent.status === 429) {
+  throw new Error("Asked to slow down");
+}
+```
+
+Do not spin in a loop inside the job waiting for 429 to clear. The try has 30 seconds. Let the queue wait.
+
+A 400 to 499 other than 429 is often final. Answer with that status if trying again is no use. See [Trying again](/queues/retries).
+
+## A pause inside one job
+
+A short pause between calls in one job is fine if the whole try still fits in 30 seconds.
+
+```ts
+for (const person of people) {
+  await sendOne(person, ctx);
+  await new Promise((r) => setTimeout(r, 200));
+}
+```
+
+Twenty pauses of 200 ms are 4 seconds, plus the sends. That can fit. Two hundred pauses will not.
+
+Prefer a delay on the next job over a long sleep. A sleeping job holds a worker place.
+
+## Count calls with the cache
+
+`ctx.cache.increment` can count how many calls a function made in a window. Use it as a brake, not as a lock.
+
+```ts
+const n = await ctx.cache.increment("mail-minute", { by: 1, ttl: 60 });
+if (n > 100) {
+  throw new Error("Over the mail pace for this minute");
+}
+```
+
+The throw asks for a retry. After the minute, the count expires and the job can go on.
+
+Cache values are shared by every call. See [Cache and counters](/functions/cache).
+
+## Order of rows
+
+If letters must go in signup order, the chain should read in that order and send one batch at a time. A fan out does not keep order: jobs finish as they can.
+
+```ts
+const people = await ctx.sql`
+  select id, email from subscribers
+  where id::text > ${after}
+  order by id::text limit ${SIZE}`;
+```
+
+Inside one job, a `for` loop keeps order. Across jobs, only a chain keeps order.
+
+## Two kinds of work, one slow service
+
+Receipts and a weekly letter may share one mail service. If both flood, both fail.
+
+Pace each chain. If you need receipts to go first, give the letter a delay, or send receipts in the request path only when there are few. There is no priority field on a job.
+
+A delayed letter waits. A receipt with no delay is due now. Due jobs are taken by due time, so the receipt is taken first if it was due first. Once both are running, they share the worker.
+
+## Pace from an app
+
+An app can queue with a delay. It should not queue a thousand jobs in a loop from the browser. Put the fan out, or the chain, in a function.
+
+<CodeGroup>
+```js JavaScript
+await pawabase.functions.call("start-campaign", { campaign_id });
+```
+
+```python Python
+pawabase.functions.call("start-campaign", {"campaign_id": campaign_id})
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/start-campaign" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{ "campaign_id": "c1" }'
+```
+</CodeGroup>
+
+The start function queues the first batch with a key, and returns.
+
+## React
+
+The page starts the campaign and follows a progress row. It does not queue each letter.
+
+```jsx React
+async function start(campaignId) {
+  const row = await pawabase.functions.call("start-campaign", { campaign_id: campaignId });
+  setCampaign(row);
+}
+```
+
+See [Show progress in your app](/queues/follow).
+
+## Next.js
+
+```ts Next.js
+// app/api/campaigns/route.ts
+import { createClient } from "@pawabase/client";
+
+export async function POST(req: Request) {
+  const { campaign_id } = await req.json();
+  const pawabase = createClient({
+    url: process.env.PAWABASE_URL!,
+    project: process.env.PAWABASE_PROJECT!,
+    apiKey: process.env.PAWABASE_KEY!,
+    accessToken: req.headers.get("authorization")?.replace("Bearer ", "") ?? null,
+  });
+  const row = await pawabase.functions.call("start-campaign", { campaign_id });
+  return Response.json(row, { status: 202 });
+}
+```
+
+## Node
+
+A server script can start the chain with the secret key:
+
+```ts Node
+await admin.functions.queue("send-batch", { campaign_id }, { key: campaign_id });
+```
+
+## FastAPI
+
+```python FastAPI
+@app.post("/campaigns/{campaign_id}/send", status_code=202)
+def send(campaign_id: str, authorization: str = Header()):
+    person = pawabase.as_user(authorization.removeprefix("Bearer "))
+    return person.functions.call("start-campaign", {"campaign_id": campaign_id})
+```
+
+## A full example
+
+A museum sends a note to members when a hall reopens. There are 800 members. The mail service asks for no more than about ten notes a second.
+
+Start:
+
+```ts start-reopen.ts
+export default async (req: Request, ctx: any) => {
+  const { hall_id } = await req.json();
+  const hall = await ctx.admin.from("halls").get(hall_id);
+
+  const row = await ctx.admin.from("campaigns").create({
+    hall_id,
+    status: "waiting",
+    done: 0,
+    total: 0,
+  });
+
+  await ctx.queue("send-reopen", { campaign_id: row.id, after: "" }, { key: row.id });
+  return Response.json({ campaign: row, hall: hall.name }, { status: 202 });
+};
+```
+
+The paced job:
+
+```ts send-reopen.ts
+const SIZE = 15;
+
+export default async (req: Request, ctx: any) => {
+  const { campaign_id, after = "" } = await req.json();
+  const campaign = await ctx.admin.from("campaigns").maybeGet(campaign_id);
+  if (!campaign || campaign.status === "ready") return;
+
+  await ctx.admin.from("campaigns").update(campaign_id, { status: "running" });
+
+  if (!campaign.total) {
+    const counted = await ctx.admin.from("members").eq("hall_id", campaign.hall_id).all();
+    await ctx.admin.from("campaigns").update(campaign_id, { total: counted.length });
+  }
+
+  const people = await ctx.sql`
+    select id, email, name from members
+    where hall_id = ${campaign.hall_id} and id::text > ${after}
+    order by id::text limit ${SIZE}`;
+
+  if (!people.length) {
+    await ctx.admin.from("campaigns").update(campaign_id, { status: "ready" });
+    return;
+  }
+
+  for (const person of people) {
+    if (person.mailed_campaign === campaign_id) continue;
+
+    const sent = await fetch(ctx.env.PAWABASE_URL + "/mail/v1/send", {
+      method: "POST",
+      headers: {
+        apikey: ctx.env.PAWABASE_SECRET_KEY,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        to: person.email,
+        subject: "The hall is open again",
+        text: `${person.name}, the hall is open.`,
+      }),
+    });
+    if (sent.status === 429) throw new Error("Mail asked us to slow down");
+    if (!sent.ok) throw new Error(`Mail said ${sent.status}`);
+
+    await ctx.admin.from("members").update(person.id, { mailed_campaign: campaign_id });
+  }
+
+  const last = people.at(-1).id;
+  const done = campaign.done + people.length;
+  await ctx.admin.from("campaigns").update(campaign_id, { done });
+
+  await ctx.queue(
+    "send-reopen",
+    { campaign_id, after: last },
+    { delay: 2, key: `${campaign_id}:${last}` },
+  );
+};
+```
+
+The `mailed_campaign` field makes a retry safe. The key on each piece stops two chains. The delay of 2 seconds keeps the pace.
+
+## Stop a chain
+
+A chain is one job at a time. To stop it, cancel the waiting job. The piece that is running may still finish.
+
+<Steps>
+  <Step title="Cancel the run">
+    Open **Functions**, then **Runs**, pick the waiting run and cancel it.
+  </Step>
+</Steps>
+
+The next piece is only queued at the end of a successful try. If you cancel the running piece, the chain stops unless that try already queued the next one. After a cancel, read the campaign row and the latest run.
+
+A job can also look at the campaign row and return if `status` is `cancelled`. Then a piece that was already queued does no more sends.
+
+```ts
+if (campaign.status === "cancelled") return;
+```
+
+## Show pace on a progress row
+
+The person does not need to see each job. They need `done` and `total`.
+
+```ts
+await ctx.admin.from("campaigns").update(campaign_id, {
+  done,
+  message: `Sent ${done}`,
+});
+```
+
+See [Show progress in your app](/queues/follow). Write progress once a batch, not once a letter.
+
+## Retry storms
+
+When a hundred jobs fail together, they wait about 10 seconds and come back together, with a little jitter. If the service is still down, they fail again and wait 30 seconds.
+
+That is the queue doing its job. It is also more load. Pace the first send so fewer jobs fail. When you replay, replay a few, wait, then more.
+
+`retries: 0` means one try only. Use that for work that is useless if it is late. Use the default retries for mail that must arrive.
+
+## Read Retry-After
+
+Some services send `Retry-After`. The job can log it. It cannot ask Pawabase to wait that exact time. Throw, and let the backoff wait.
+
+```ts
+if (sent.status === 429) {
+  console.warn("retry-after", sent.headers.get("retry-after"));
+  throw new Error("Asked to slow down");
+}
+```
+
+If the header asks for minutes, a 10 second retry may fail again. That is still better than a tight loop.
+
+## A warehouse that takes one order at a time
+
+Some services are not about rate. They are about order. The warehouse wants order 12 before order 13.
+
+Queue the warehouse job from the order job, after the order is saved. Give it a key of the order id. If two orders must stay in sequence, one warehouse job should read unpaid orders in id order and send a small batch, then queue itself again.
+
+```ts tell-warehouse.ts
+export default async (req: Request, ctx: any) => {
+  const { after = "" } = await req.json();
+  const orders = await ctx.sql`
+    select id, sku, qty from orders
+    where sent_to_warehouse = false and id::text > ${after}
+    order by id::text limit 5`;
+
+  if (!orders.length) return;
+
+  for (const order of orders) {
+    const told = await fetch("https://warehouse.example.com/orders", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ctx.env.WAREHOUSE_KEY}`,
+        "content-type": "application/json",
+        "idempotency-key": `order-${order.id}`,
+      },
+      body: JSON.stringify(order),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!told.ok) throw new Error(`Warehouse said ${told.status}`);
+    await ctx.admin.from("orders").update(order.id, { sent_to_warehouse: true });
+  }
+
+  const last = orders.at(-1).id;
+  await ctx.queue("tell-warehouse", { after: last }, { delay: 1, key: `warehouse:${last}` });
+};
+```
+
+The idempotency key makes a retry safe. The chain keeps order.
+
+## Depth
+
+A job that queues another job adds to the chain of work. Events that set each other off stop after a few hops. A queue chain that you write yourself can be long, as long as each job finishes and queues the next. Keep each hop small. Do not have a job queue itself with no `after` and no end: that is a loop, and it will fill the 10,000 waiting jobs.
+
+## Mixing delayed work and work that is due now
+
+A review asked for in three days has `delay` of three days. It does not block today's receipts. Only due jobs are taken.
+
+A retry that is waiting is also not due yet. It does not block other due jobs.
+
+What does slow today's work is a flood of due jobs. Pace those.
+
+## Measure the other service
+
+Before you pick a batch size, send a few calls and time them.
+
+| If one call takes | A batch of 20 takes | Fits in 30 seconds |
+| --- | --- | --- |
+| 50 ms | about 1 second | yes |
+| 400 ms | about 8 seconds | yes |
+| 2 seconds | about 40 seconds | no |
+
+Leave room for a slow call. If one call can take 2 seconds, a batch of 5 is safer than 20.
+
+Use `AbortSignal.timeout` on `fetch` so one hung call does not eat the whole try.
+
+## Options that affect pace
+
+| Option | Where | Effect on pace |
+| --- | --- | --- |
+| `delay` | queue | The job is not due until then |
+| `key` | queue | A second copy is not added |
+| `retries` | queue or `ctx.queue` | More retries mean more load later |
+| batch size | your code | Larger batches mean fewer jobs and longer tries |
+| pause in a loop | your code | Holds a worker place |
+
+There is no `rate`, `concurrency` or `priority` option on `functions.queue` or `ctx.queue`.
+
+`ctx.queue(name, data, { delay, retries, key })` is the full set.
+
+## What not to invent
+
+Do not document a named queue per function. There is one job queue.
+
+Do not document a worker count you can set per job. The server has `FUNCTIONS_AT_ONCE` for functions as a whole. Jobs use half of that, at least 2. See [How fast jobs start](/queues/speed).
+
+Do not sleep for minutes inside a job. Use `delay`.
+
+## A note on fairness
+
+Jobs of every function share the worker. A paced mail chain that runs one job at a time leaves room for receipts and imports. A fan out of a thousand mail jobs fills the worker and the waiting list.
+
+If two chains must both move, give each a delay between pieces. They will take turns as they become due.
+
+## Keys and pace together
+
+A key does not slow work down. It only stops a second copy. Use both: a key so a double click does not start two chains, and a delay so the chain does not race.
+
+```ts
+await ctx.queue("send-reopen", { campaign_id, after: "" }, { key: campaign_id });
+```
+
+A second start with the same key returns the first run. The chain still paces itself with delay.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Delay | 30 days |
+| Time of one try | 30 seconds |
+| Jobs waiting | 10,000 |
+| Data of one job | 1 MB |
+| Key length | 200 characters |
+
+A chain of 800 members in batches of 15 is about 54 jobs, one after another. That is well under 10,000 waiting.
+
+## Checklist before a large send
+
+1. Count the rows.
+2. Pick a batch that finishes in well under 30 seconds.
+3. Mark each row as sent so a retry is safe.
+4. Queue the first piece with a key.
+5. Queue the next piece with a delay and a key of the last id.
+6. Write `done` on a progress row.
+7. Watch **Runs** for 429 and timeouts.
+8. If the service asks you to slow down, raise the delay.
+
+## After the send
+
+When the last piece finds no more rows, set the campaign to `ready`. Staff can then see the count in Studio and on the progress row.
+
+If some letters failed and were skipped on purpose, write that count too. A report of sent, skipped and failed is more useful than a single Done badge.
+
+See [Build: send a thousand emails](/queues/build-email) for a full send with a report.
+
+Keep the report row after the jobs leave the history. Jobs last 7 days. The campaign row can last as long as you need.
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The other service returns 429">
+    You are going too fast. Lower the batch size, raise the delay, and throw on 429 so the backoff adds a pause. Do not fan out more jobs.
+  </Accordion>
+  <Accordion title="Jobs run out of time">
+    The batch is too big, or a pause in the loop is too long. Cut the batch. Keep the try well under 30 seconds.
+  </Accordion>
+  <Accordion title="Letters arrive out of order">
+    Jobs were fanned out. Use a chain if order matters. Inside one job, send in a loop.
+  </Accordion>
+  <Accordion title="Two chains send the same letters">
+    A retry queued the next piece twice. Put a key on each piece, and mark each person as mailed before or after the send in a way that a second run can see.
+  </Accordion>
+  <Accordion title="The chain stops in the middle">
+    Open **Runs**. The last job may have failed. Fix the cause and replay that job. The key on the next piece still holds if that piece was already queued.
+  </Accordion>
+  <Accordion title="A delay of 2 ran at once">
+    `delay` is seconds. `delay: 2` is two seconds. `delay: 2000` is 2000 seconds, about 33 minutes. A delay over 30 days is `400 invalid_delay`.
+  </Accordion>
+  <Accordion title="429 queue_full">
+    Something queued too many jobs. Stop the flood. A chain keeps waiting jobs near one, not thousands.
+  </Accordion>
+  <Accordion title="Retries make the flood worse">
+    Failed jobs come back together, even with jitter. Pace the first send so fewer fail. Replay in small groups.
+  </Accordion>
+  <Accordion title="A job sleeps and other work waits">
+    A sleeping job holds a place. Use `delay` on the next job instead of a long sleep.
+  </Accordion>
+  <Accordion title="Receipts wait behind a letter">
+    Both share the worker. Keep letter batches small and delayed so places stay free. There is no priority field.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="How fast jobs start" icon="/icons/queue.svg" href="/queues/speed">
+    And what slows them down.
+  </Card>
+  <Card title="Add many jobs" icon="/icons/queue.svg" href="/queues/many">
+    One job for each row.
+  </Card>
+  <Card title="Run later" icon="/icons/schedule.svg" href="/queues/delay">
+    In a minute, or in three weeks.
+  </Card>
+  <Card title="Build: send a thousand emails" icon="/icons/mail.svg" href="/queues/build-email">
+    Slowly, once each, with a report.
+  </Card>
+</CardGroup>

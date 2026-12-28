@@ -1,0 +1,221 @@
+---
+title: "Tutorial: a small API"
+description: "Several paths in one function."
+---
+
+Sometimes you want an address of your own with a few paths: list things, add one, read one, remove it. Other programs call it, and you decide exactly what they see. Here one function serves a tiny bookmarks API with its own keys.
+
+You could often use the [data API](/database/overview) directly. Write your own when the shape must differ from your tables, when several tables make one answer, or when callers are machines that should have one key for one thing.
+
+## The API
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `GET` | `/functions/v1/bookmarks` | List |
+| `POST` | `/functions/v1/bookmarks` | Add |
+| `GET` | `/functions/v1/bookmarks/{id}` | Read one |
+| `DELETE` | `/functions/v1/bookmarks/{id}` | Remove |
+
+A function receives calls to its own address and to any path under it.
+
+## 1. Table and keys
+
+<Steps>
+  <Step title="bookmarks">
+    **Database** → **Create table** `bookmarks`: `owner` (**Text (short)**, required), `url` (**URL**, required), `title` (**Text (short)**, maximum length 200).
+  </Step>
+  <Step title="api_tokens">
+    `api_tokens`: `owner` (**Text (short)**, required), `hash` (**Text (short)**, required, unique), `revoked` (**Yes / no**, default false).
+  </Step>
+  <Step title="Function">
+    **Functions** → **New function** `bookmarks`, **Your apps**. **SQL** on.
+  </Step>
+</Steps>
+
+We store only a hash of each token. If the table leaks, the tokens do not.
+
+## 2. The function
+
+```ts bookmarks.ts
+const json = (data, status = 200) => Response.json(data, { status });
+const fail = (status, error) => json({ error }, status);
+
+async function sha256(text) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function who(req, ctx) {
+  const token = req.headers.get("x-api-token") ?? "";
+  if (token.length < 20) return null;
+  const [row] = await ctx.sql`
+    select owner from api_tokens where hash = ${await sha256(token)} and not revoked`;
+  return row?.owner ?? null;
+}
+
+export default async (req, ctx) => {
+  const owner = await who(req, ctx);
+  if (!owner) return fail(401, "missing or unknown token");
+
+  const url = new URL(req.url);
+  const id = url.pathname.split("/bookmarks")[1]?.replace(/^\//, "") || null;
+
+  if (!id && req.method === "GET") {
+    const limit = Math.min(Number(url.searchParams.get("limit")) || 20, 100);
+    const before = url.searchParams.get("before") ?? new Date(Date.now() + 86_400_000).toISOString();
+    const rows = await ctx.sql`
+      select id::text, url, title, created_at::text from bookmarks
+      where owner = ${owner} and created_at < ${before}::timestamptz
+      order by created_at desc
+      limit ${limit}`;
+    return json({ data: rows, next: rows.length === limit ? rows.at(-1).created_at : null });
+  }
+
+  if (!id && req.method === "POST") {
+    const body = await req.json().catch(() => null);
+    let link;
+    try { link = new URL(body?.url); } catch { return fail(422, "url must be a web address"); }
+    if (!["http:", "https:"].includes(link.protocol)) return fail(422, "only http and https");
+    const [row] = await ctx.sql`
+      insert into bookmarks (id, owner, url, title)
+      values (gen_random_uuid()::text, ${owner}, ${link.href}, ${String(body.title ?? "").slice(0, 200)})
+      returning id::text, url, title, created_at::text`;
+    return json(row, 201);
+  }
+
+  if (id && req.method === "GET") {
+    const [row] = await ctx.sql`
+      select id::text, url, title, created_at::text from bookmarks
+      where id = ${id} and owner = ${owner}`;
+    return row ? json(row) : fail(404, "not found");
+  }
+
+  if (id && req.method === "DELETE") {
+    const rows = await ctx.sql`
+      delete from bookmarks where id = ${id} and owner = ${owner} returning id::text`;
+    return rows.length ? new Response(null, { status: 204 }) : fail(404, "not found");
+  }
+
+  return fail(405, "method not allowed");
+};
+```
+
+Every query carries `owner = …`. That line is the security: with it, one caller cannot read another's row even by guessing an id.
+
+If `req.url` has a different shape on your server, log it once and adjust how you take the id:
+
+```ts
+console.log(req.url);
+```
+
+## 3. Make a token
+
+A function that signed-in users call, `make-token`, **SQL** on:
+
+```ts make-token.ts
+export default async (req, ctx) => {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = "bm_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  await ctx.sql`insert into api_tokens (id, owner, hash)
+    values (gen_random_uuid()::text, ${ctx.user.id}, ${hex})`;
+  return { token, note: "Copy it now. We cannot show it again." };
+};
+```
+
+Revoke by setting `revoked` in **Database**, or a small function of your own.
+
+## 4. Try it
+
+<CodeGroup>
+```bash HTTP
+BASE="$PAWABASE_URL/functions/v1/bookmarks"
+curl -X POST "$BASE" -H "apikey: $PAWABASE_KEY" -H "x-api-token: $TOKEN" \
+  -H "content-type: application/json" -d '{"url":"https://example.com","title":"Example"}'
+curl "$BASE?limit=10" -H "apikey: $PAWABASE_KEY" -H "x-api-token: $TOKEN"
+curl -X DELETE "$BASE/$ID" -H "apikey: $PAWABASE_KEY" -H "x-api-token: $TOKEN" -i
+```
+
+```js JavaScript
+const headers = { "x-api-token": token };
+const made = await pawabase.functions.call("bookmarks",
+  { url: "https://example.com" }, { method: "POST" });
+const list = await pawabase.functions.call("bookmarks", undefined,
+  { method: "GET", query: { limit: 10 } });
+```
+
+```python Python
+made = pawabase.functions.call("bookmarks", {"url": "https://example.com"}, method="POST")
+page = pawabase.functions.call("bookmarks", method="GET", params={"limit": 10})
+```
+</CodeGroup>
+
+To send `x-api-token` with the SDKs, use their general request with headers, or call with `fetch`. The `apikey` header is needed with every call: the token is your own second check.
+
+## 5. Paging
+
+`next` is the time of the last item. Send it back as `before` to get the next page. This stays correct while new bookmarks arrive, which page numbers do not.
+
+## 6. Errors that help
+
+Return the same shape every time: `{ "error": "…" }` with a fitting status. Do not send database messages to callers.
+
+## 7. Limit each caller
+
+```ts
+const slot = `rate:${owner}:${Math.floor(Date.now() / 60_000)}`;
+const n = (await ctx.cache.get(slot)) ?? 0;
+if (n >= 60) return fail(429, "slow down");
+await ctx.cache.set(slot, n + 1, { ttl: 120 });
+```
+
+## 8. Versioning
+
+When the shape must change, add a path: `/bookmarks/v2`. Or a new function, `bookmarks-v2`, and keep the old one until callers move.
+
+## Document it
+
+Write a short page for callers: the four paths, one example each, the errors. A machine can read an OpenAPI file; a person reads examples.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Body | 6 MB |
+| Time | 30 seconds |
+| Page | 100 here |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Every call is 401">
+    **Why:** the header is not reaching the function, or the hash differs.
+
+    **What to do:** log the header's length, never its value.
+  </Accordion>
+  <Accordion title="Path part is missing">
+    **Why:** `req.url` differs from what the code expects.
+
+    **What to do:** print it and adjust.
+  </Accordion>
+  <Accordion title="permission denied">
+    **Why:** **SQL** off.
+
+    **What to do:** turn it on and **Deploy**.
+  </Accordion>
+  <Accordion title="Browser blocks it">
+    **Why:** the header is not allowed across sites.
+
+    **What to do:** see [CORS](/functions/cors-and-browsers).
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Short links" icon="/icons/functions.svg" href="/functions/build-shortlinks">Another small service.</Card>
+  <Card title="Requests" icon="/icons/functions.svg" href="/functions/requests">Read the call.</Card>
+  <Card title="Data API" icon="/icons/database.svg" href="/database/overview">What you get free.</Card>
+  <Card title="Safe functions" icon="/icons/rules.svg" href="/functions/security">Checks.</Card>
+</CardGroup>

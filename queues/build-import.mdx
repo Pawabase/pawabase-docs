@@ -1,0 +1,268 @@
+---
+title: "Tutorial: import a large file"
+description: "Piece by piece, with progress."
+---
+
+A shop owner has a spreadsheet of 20,000 products. They upload it, and want to watch it go in, to hear about bad lines, and not to lose everything if one line is wrong.
+
+You will build that: a bucket for the file, a table for the import, a function that reads the file in slices, another that writes each slice, and a progress bar.
+
+For small files, Studio's **Database** → **Data** → **Import** does the job by hand. This tutorial is for your own users.
+
+## The design
+
+```text
+app ─▶ upload file ─▶ POST start-import ─▶ split ─▶ many "import-rows" jobs
+app ◀── progress: imports.done / imports.total
+```
+
+The file is cut into pieces of 500 lines. Each piece is its own job.
+
+## 1. Bucket and tables
+
+<Steps>
+  <Step title="Bucket">
+    **Storage** → **New bucket** `imports`, private.
+  </Step>
+  <Step title="imports">
+    **Database** → **Create table** `imports`: `file_key` (**Text (short)**, required), `status` (**Choice**: `waiting`, `working`, `done`, `failed`, default `waiting`), `total` (**Integer**), `done` (**Integer**, default 0), `bad` (**Integer**, default 0), `owner_id` (**Text (short)**, required).
+  </Step>
+  <Step title="import_errors">
+    `import_errors`: `import_id` (**Relation**), `line` (**Integer**), `why` (**Text (short)**).
+  </Step>
+  <Step title="products">
+    `products`: `sku` (**Text (short)**, required, unique), `name` (**Text (short)**, required), `price` (**Number**, minimum 0).
+  </Step>
+  <Step title="Access">
+    `imports` and `import_errors`: **Each user sees and changes their own records** with owner `owner_id`. `products`: as your shop needs.
+  </Step>
+</Steps>
+
+## 2. Upload from the app
+
+<CodeGroup>
+```js JavaScript
+async function importFile(file) {
+  const key = `${crypto.randomUUID()}.csv`;
+  await pawabase.storage.from("imports").upload(key, file);
+  const row = await pawabase.from("imports").create({ file_key: key });
+  await pawabase.functions.call("start-import", { import_id: row.id });
+  return row.id;
+}
+```
+
+```python Python
+import uuid
+from pathlib import Path
+
+def import_file(path: str) -> str:
+    key = f"{uuid.uuid4()}.csv"
+    pawabase.storage.from_("imports").upload(key, Path(path))
+    row = pawabase.from_("imports").create({"file_key": key})
+    pawabase.functions.call("start-import", {"import_id": row["id"]})
+    return row["id"]
+```
+</CodeGroup>
+
+The row is filled with the signed-in user's id by the **Owner field**, set on the table's **Settings**.
+
+## 3. Split the file
+
+`start-import`, **Signed-in users**, with **Full access to data** and **SQL**.
+
+```ts start-import.ts
+const PIECE = 500;
+
+export default async (req, ctx) => {
+  const { import_id } = await req.json();
+  const job = await ctx.admin.from("imports").get(import_id);
+  if (job.owner_id !== ctx.user.id) return new Response("not yours", { status: 403 });
+  if (job.status !== "waiting") return { already: true };
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/storage/v1/object/imports/${job.file_key}`, {
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY },
+  });
+  if (!res.ok) throw new Error(`cannot read the file: ${res.status}`);
+  const lines = (await res.text()).split(/\r?\n/).filter(Boolean);
+  const header = lines.shift();
+  if (header !== "sku,name,price") {
+    await ctx.admin.from("imports").update(import_id, { status: "failed" });
+    return Response.json({ error: "the first line must be sku,name,price" }, { status: 422 });
+  }
+
+  await ctx.admin.from("imports").update(import_id, { status: "working", total: lines.length });
+
+  for (let i = 0; i < lines.length; i += PIECE) {
+    await ctx.queue(
+      "import-rows",
+      { import_id, first: i + 2, lines: lines.slice(i, i + PIECE) },
+      { key: `import:${import_id}:${i}` },
+    );
+  }
+  return { pieces: Math.ceil(lines.length / PIECE) };
+};
+```
+
+500 short lines are far under the 1 MB of a job. A wide file needs smaller pieces. Check the storage address in your project's **API reference**, and keep `PAWABASE_URL` and `PAWABASE_SECRET_KEY` as variables.
+
+A very large file (over a few hundred thousand lines) will not be read in one function. Then ask the app to send it in chunks, or run the split on your server.
+
+## 4. Write one piece
+
+`import-rows`, **SQL** on.
+
+```ts import-rows.ts
+function parse(line) {
+  const [sku, name, price] = line.split(",").map((s) => s.trim());
+  if (!sku) return { why: "no sku" };
+  if (!name) return { why: "no name" };
+  const p = Number(price);
+  if (!Number.isFinite(p) || p < 0) return { why: `bad price ${price}` };
+  return { sku, name, price: p };
+}
+
+export default async (req, ctx) => {
+  const { import_id, first, lines } = await req.json();
+  const good = [];
+  const bad = [];
+  lines.forEach((line, i) => {
+    const r = parse(line);
+    r.why ? bad.push({ line: first + i, why: r.why }) : good.push(r);
+  });
+
+  if (good.length) {
+    await ctx.sql(
+      `insert into products (id, sku, name, price)
+       select gen_random_uuid()::text, x.sku, x.name, x.price
+       from jsonb_to_recordset($1::jsonb) as x(sku text, name text, price numeric)
+       on conflict (sku) do update set name = excluded.name, price = excluded.price`,
+      [JSON.stringify(good)],
+    );
+  }
+  for (const b of bad) {
+    await ctx.sql`
+      insert into import_errors (id, import_id, line, why)
+      values (gen_random_uuid()::text, ${import_id}, ${b.line}, ${b.why})`;
+  }
+
+  await ctx.sql`
+    update imports set done = done + ${lines.length}, bad = bad + ${bad.length},
+      status = case when done + ${lines.length} >= total then 'done' else 'working' end
+    where id = ${import_id}`;
+  return { good: good.length, bad: bad.length };
+};
+```
+
+A simple split on commas fails on quoted commas. For real spreadsheets use a CSV library in **Settings** → **Packages**, such as `npm:csv-parse`.
+
+The duplicate `sku` in one piece would break the upsert, so keep only the last of each:
+
+```ts
+const unique = [...new Map(good.map((r) => [r.sku, r])).values()];
+```
+
+A retry of a piece would count its lines twice. Make the count part of a claim: see [safe to run twice](/queues/run-once).
+
+## 5. Show progress
+
+<CodeGroup>
+```js JavaScript
+async function watch(id, onProgress) {
+  for (;;) {
+    const row = await pawabase.from("imports").get(id);
+    onProgress(row.done / (row.total || 1), row);
+    if (row.status === "done" || row.status === "failed") return row;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+```
+
+```python Python
+import time
+
+def watch(import_id):
+    while True:
+        row = pawabase.from_("imports").get(import_id)
+        print(f"{row['done']} of {row['total']}")
+        if row["status"] in ("done", "failed"):
+            return row
+        time.sleep(1.5)
+```
+</CodeGroup>
+
+For a live bar without asking again and again, turn **Broadcast changes** on for `imports` and listen:
+
+```js
+const channel = pawabase.realtime.channel("resource:imports");
+channel.onEvent("updated", ({ payload }) => draw(payload.record));
+await channel.subscribe();
+```
+
+## 6. Show the bad lines
+
+```js
+const errors = await pawabase.from("import_errors").eq("import_id", id).order("line").execute();
+for (const e of errors.data) console.log(`line ${e.line}: ${e.why}`);
+```
+
+Let the owner fix those lines and upload only them.
+
+## 7. Clean up
+
+Old files and errors: a [nightly clean-up](/schedules/build-cleanup) removes imports older than 30 days.
+
+## Test it
+
+<Steps>
+  <Step title="A small file">
+    Ten lines, one with a bad price. You should see 9 good, 1 bad.
+  </Step>
+  <Step title="Twice">
+    Upload again. Products are updated, not doubled.
+  </Step>
+  <Step title="Large">
+    Generate 20,000 lines and watch the pieces in **Runs**.
+  </Step>
+</Steps>
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| One job | 1 MB |
+| One run | 30 seconds |
+| Waiting | 10,000 jobs, so 5 million lines at 500 |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The split times out">
+    **Why:** the file is very large.
+
+    **What to do:** split on your server.
+  </Accordion>
+  <Accordion title="Duplicate key error">
+    **Why:** the same sku twice in one piece.
+
+    **What to do:** keep the last of each.
+  </Accordion>
+  <Accordion title="Progress stops short">
+    **Why:** a piece failed.
+
+    **What to do:** open **Runs**, fix, replay.
+  </Accordion>
+  <Accordion title="403 on upload">
+    **Why:** the bucket refuses the user.
+
+    **What to do:** see [who may upload](/files/overview).
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Import in Studio" icon="/icons/import.svg" href="/database/import">By hand.</Card>
+  <Card title="Show progress" icon="/icons/realtime.svg" href="/queues/follow">Live bars.</Card>
+  <Card title="Upload files" icon="/icons/files.svg" href="/files/upload">The upload.</Card>
+  <Card title="A report people wait for" icon="/icons/queue.svg" href="/queues/build-report">The next build.</Card>
+</CardGroup>

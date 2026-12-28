@@ -1,0 +1,238 @@
+---
+title: "Tutorial: check your website"
+description: "Notice when it stops answering."
+---
+
+You want to know your site is down before a buyer tells you. Every two minutes, something should ask it for a page. If it does not answer twice in a row, you get a message. When it comes back, you get another, and you can see how long it was gone.
+
+You will build that with two tables, one function and one schedule. No extra service.
+
+One honest limit first: your checker runs on your Pawabase server. If that server is down, the checker is down too. To watch your Pawabase itself, use a check from somewhere else. This one is for the sites and services you run beside it.
+
+## 1. The tables
+
+<Steps>
+  <Step title="monitors">
+    **Database** → **Create table** `monitors`: `name` (**Text (short)**, required), `url` (**URL**, required), `must_contain` (**Text (short)**), `down_since` (**Date & time**), `fails` (**Integer**, default 0), `on` (**Yes / no**, default true).
+  </Step>
+  <Step title="checks">
+    Create `checks`: `monitor_id` (**Relation** to `monitors`), `status` (**Integer**), `ms` (**Integer**), `ok` (**Yes / no**), `error` (**Text (short)**).
+  </Step>
+  <Step title="Add a monitor">
+    **Add row**: name `shop`, url `https://example.com`.
+  </Step>
+</Steps>
+
+Access: **Private: secret keys and Studio only**.
+
+Add an index on `checks` with columns `monitor_id` and `created_at` descending, so the history loads fast.
+
+## 2. The function
+
+**New function** `check-sites`, **Your apps**.
+
+```ts check-sites.ts
+const TIMEOUT = 8000;
+
+async function probe(m) {
+  const started = Date.now();
+  try {
+    const res = await fetch(m.url, { signal: AbortSignal.timeout(TIMEOUT), redirect: "follow" });
+    const ms = Date.now() - started;
+    if (!res.ok) return { status: res.status, ms, ok: false, error: `answered ${res.status}` };
+    if (m.must_contain) {
+      const body = await res.text();
+      if (!body.includes(m.must_contain)) {
+        return { status: res.status, ms, ok: false, error: "text not found" };
+      }
+    }
+    return { status: res.status, ms, ok: true, error: null };
+  } catch (e) {
+    return { status: 0, ms: Date.now() - started, ok: false, error: e.name === "TimeoutError" ? "no answer in time" : String(e.message).slice(0, 200) };
+  }
+}
+
+export default async (req, ctx) => {
+  const monitors = await ctx.sql`
+    select id::text as id, name, url, must_contain, fails, down_since
+    from monitors where "on" limit 20`;
+
+  const results = await Promise.all(monitors.map(async (m) => {
+    const r = await probe(m);
+    await ctx.sql`
+      insert into checks (id, monitor_id, status, ms, ok, error)
+      values (gen_random_uuid()::text, ${m.id}, ${r.status}, ${r.ms}, ${r.ok}, ${r.error})`;
+
+    if (r.ok) {
+      if (m.down_since) await ctx.queue("tell", { monitor: m.name, up: true, since: m.down_since });
+      await ctx.sql`update monitors set fails = 0, down_since = null where id = ${m.id}`;
+    } else {
+      const [row] = await ctx.sql`
+        update monitors set fails = fails + 1,
+          down_since = case when fails + 1 >= 2 and down_since is null then now() else down_since end
+        where id = ${m.id}
+        returning fails, down_since`;
+      if (row.fails === 2) await ctx.queue("tell", { monitor: m.name, up: false, error: r.error });
+    }
+    return { name: m.name, ok: r.ok };
+  }));
+
+  return { results };
+};
+```
+
+Two failures in a row, not one, avoid a message for a single blink. The message is sent once when it goes down, and once when it comes back.
+
+## 3. The message
+
+**New function** `tell`.
+
+```ts tell.ts
+export default async (req, ctx) => {
+  const { monitor, up, since, error } = (await req.json()) ?? {};
+  const minutes = since ? Math.round((Date.now() - Date.parse(since)) / 60000) : 0;
+  const subject = up ? `${monitor} is back` : `${monitor} is down`;
+  const text = up ? `It was down for about ${minutes} minutes.` : `It stopped answering: ${error}`;
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ to: ctx.env.ALERT_EMAIL, subject, text }),
+  });
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+  return { told: monitor };
+};
+```
+
+**Variables**: `PAWABASE_URL`, `PAWABASE_SECRET_KEY`, `ALERT_EMAIL`. Turn on **SQL** for `check-sites`. **Deploy** both.
+
+For a chat message, send a POST to your chat's incoming webhook URL, kept as a variable.
+
+```ts
+await fetch(ctx.env.CHAT_WEBHOOK, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ text: subject }),
+});
+```
+
+## 4. Try it
+
+**Run** on `check-sites`. The row for `shop` shows ok. Now change the url to `https://example.invalid` and run twice. The second run queues `tell`. Change the url back and run once: `shop is back`.
+
+## 5. The schedule
+
+**Triggers** → **New trigger** → **Every few minutes** → `2`.
+
+Two minutes and two failures mean at most about four minutes before a message.
+
+## 6. A page to look at
+
+In your admin app, show the latest state of each:
+
+<CodeGroup>
+```js JavaScript
+const monitors = await admin.from("monitors").order("name").execute();
+
+for (const m of monitors.data) {
+  console.log(m.name, m.down_since ? `down since ${m.down_since}` : "up");
+}
+```
+
+```python Python
+for m in admin.from_("monitors").order("name").execute():
+    print(m["name"], f"down since {m['down_since']}" if m["down_since"] else "up")
+```
+</CodeGroup>
+
+Uptime over the last week, in **SQL editor**:
+
+```sql
+select m.name,
+       round(100.0 * count(*) filter (where c.ok) / nullif(count(*), 0), 2) as uptime,
+       round(avg(c.ms)) as typical_ms
+from checks c
+join monitors m on m.id = c.monitor_id
+where c.created_at > now() - interval '7 days'
+group by m.name
+order by uptime;
+```
+
+## 7. Keep it small
+
+One check every 2 minutes is 720 rows a day for each monitor. Delete old ones with the pattern from [a nightly clean-up](/schedules/build-cleanup):
+
+```sql
+delete from checks where created_at < now() - interval '30 days';
+```
+
+For a long memory, keep one row per day in `check_days` with the number of checks and failures, and delete the detail.
+
+## Slow is also a fault
+
+A site that answers in nine seconds is nearly down. Add `slow_ms` (**Integer**) to `monitors`:
+
+```ts
+if (r.ok && m.slow_ms && r.ms > m.slow_ms) {
+  console.log(`${m.name} slow: ${r.ms} ms`);
+}
+```
+
+Tell someone only if it is slow several times in a row, using a second counter the same way as `fails`.
+
+## A certificate or a domain
+
+A check over `https` fails if the certificate is bad, so it is covered. To warn before it ends you need a service that reads certificates; the function cannot.
+
+## Quiet hours
+
+Do not wake people at three for a test server. Put `quiet_from` and `quiet_to` on a monitor, and skip `tell` inside them. Record the failure anyway.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Monitors per run | 20 here, checked side by side |
+| Each check | 8 seconds |
+| Run | 30 seconds |
+
+With more, queue one function per monitor instead of checking them all together.
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The run times out">
+    **Why:** too many slow sites at once.
+
+    **What to do:** lower the timeout or queue one job per monitor.
+  </Accordion>
+  <Accordion title="A site that works shows down">
+    **Why:** it refuses requests without a browser, or your `must_contain` is wrong.
+
+    **What to do:** open the run's log, try the url yourself.
+  </Accordion>
+  <Accordion title="No message">
+    **Why:** only one failure so far, or mail has no provider.
+
+    **What to do:** check `fails`, and **Mail**.
+  </Accordion>
+  <Accordion title="Many messages">
+    **Why:** the site flaps.
+
+    **What to do:** ask for 3 failures.
+  </Accordion>
+  <Accordion title="Calls to my own network are refused">
+    **Why:** functions cannot reach private addresses.
+
+    **What to do:** check public addresses only.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Monitor your project" icon="/icons/monitor.svg" href="/monitor/overview">What Pawabase records.</Card>
+  <Card title="Webhooks out" icon="/icons/webhooks.svg" href="/webhooks/overview">Tell other systems.</Card>
+  <Card title="Clean up old data" icon="/icons/database.svg" href="/schedules/build-cleanup">Keep the table small.</Card>
+  <Card title="Queues" icon="/icons/queue.svg" href="/queues/overview">One job per check.</Card>
+</CardGroup>

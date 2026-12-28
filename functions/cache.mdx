@@ -1,0 +1,710 @@
+---
+title: "Cache and counters"
+description: "Keep an answer, count things, limit callers."
+---
+
+Every call of a function starts from nothing. That keeps people apart, and it has a price: a function that asks an exchange rate service will ask it again for every single caller, though the rate changes once an hour.
+
+`ctx.cache` is a small shared memory for that. You put something in under a name, and the next call, for anyone, can take it out. It can also count, and with counting you can stop somebody from calling too often.
+
+```ts rates.ts
+export default async (req, ctx) => {
+  const kept = await ctx.cache.get("rates");
+  if (kept) return kept;
+
+  const answer = await fetch("https://rates.example.com/NGN", {
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!answer.ok) throw new Error(`The rates service said ${answer.status}`);
+
+  const rates = await answer.json();
+  await ctx.cache.set("rates", rates, { ttl: 3600 }); // seconds
+  return rates;
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const rates = await pawabase.functions.call("rates"); // slow the first time
+const again = await pawabase.functions.call("rates"); // quick for an hour, for everyone
+```
+
+```python Python
+rates = pawabase.functions.call("rates")  # slow the first time
+again = pawabase.functions.call("rates")  # quick for an hour, for everyone
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/rates" -H "apikey: $PAWABASE_KEY"
+```
+</CodeGroup>
+
+Look, take it if it is there, otherwise make it and leave it for the next one. Nearly every use of a cache is this one pattern.
+
+There is nothing to turn on. Every function has it.
+
+## The one rule
+
+The cache is memory on the server. It is empty after a restart, and when it is full, things go to make room. So there is one rule, and everything on this page follows from it:
+
+**Your function must still be right when the cache is empty.** It may be slower. It may not be wrong.
+
+A test for any value: "if this vanished right now, what would happen?"
+
+| Value | If it vanished | Cache? |
+| --- | --- | --- |
+| Exchange rates | We ask again | Yes |
+| The ten best sellers | We count again | Yes |
+| How often someone called in the last minute | They get a few more tries | Yes |
+| A basket somebody filled | Their basket is empty | No, [a table](/database/tables) |
+| Whether an order was paid | We ship it for nothing, or not at all | Never |
+
+## Put in, take out
+
+### set
+
+```ts
+await ctx.cache.set("greeting", "hello");                          // for 30 days
+await ctx.cache.set("menu", { soup: 1200, rice: 2500 }, { ttl: 300 }); // for five minutes
+```
+
+`ttl` stands for "time to live", in seconds. After that the value is gone by itself. Without it, a value stays for 30 days, the longest there is.
+
+Give one nearly always. Everything in a cache is a copy, and a copy grows old. The `ttl` is your answer to "how old may this be before it does harm?"
+
+You can keep anything JSON can hold: text, numbers, lists, objects. A `Date` comes back as text. A `Map`, a function or a `Response` cannot be kept. Turn them into plain data first.
+
+Setting a name again replaces the value, and its time starts anew.
+
+### get
+
+```ts
+const menu = await ctx.cache.get("menu"); // the value, or null
+```
+
+`null` means "not here": never set, run out, or dropped. Mind the values that count as false:
+
+```ts
+const count = await ctx.cache.get("open-orders");
+if (count) return count;          // wrong: 0 is kept, and looks missing
+if (count !== null) return count; // right
+```
+
+If "there is none" is a real answer you want to keep, wrap it, so that you can tell it from "not here":
+
+```ts
+await ctx.cache.set(`coupon:${code}`, { found: coupon ?? null }, { ttl: 60 });
+```
+
+### delete
+
+```ts
+await ctx.cache.delete("menu");
+```
+
+Use it when you know the value has changed. If it was not there, nothing happens.
+
+## One helper
+
+Write the pattern once and use it by name:
+
+```ts
+async function remember<T>(ctx, key: string, ttl: number, make: () => Promise<T>): Promise<T> {
+  const kept = await ctx.cache.get(key);
+  if (kept !== null) return kept;
+
+  const made = await make();
+  await ctx.cache.set(key, made, { ttl });
+  return made;
+}
+```
+
+```ts top-products.ts
+export default (req, ctx) =>
+  remember(ctx, "top-products", 60, () =>
+    ctx.sql`
+      select p.name, sum(o.quantity)::int as sold
+      from orders o join products p on p.id = o.product_id
+      where o.created_at > now() - interval '7 days'
+      group by p.id, p.name
+      order by sold desc
+      limit 10`,
+  );
+```
+
+If `make` throws, nothing is kept, so the next caller tries again. That is what you want. Never keep a failure for an hour.
+
+## In Studio
+
+<Steps>
+  <Step title="Run it twice">
+    Open the function on **Code** and press **Run** twice. Look at the time beside the status. The second should be far shorter.
+  </Step>
+  <Step title="Log what happened">
+    Add `console.log(kept ? "from the cache" : "made anew")` and look under **Logs**.
+  </Step>
+  <Step title="Start afresh">
+    There is no list of what is in the cache. To empty a value, run a line with `ctx.cache.delete`, or change its name in the code.
+  </Step>
+</Steps>
+
+**Run** uses the same cache as your live functions. A value you set while trying is there for everybody.
+
+## Choose good names
+
+All functions share one cache. If two of them use the name `list` for different things, each reads the other's. So put what it is in front, and everything the value depends on after it:
+
+```ts
+`rates:${currency}`
+`report:${day}`
+`products:${shop}:${page}:${sort}`
+```
+
+"Everything the value depends on" is the part to be careful with. Forget the page, and everyone sees page 1. Forget the person, and it gets much worse:
+
+```ts
+// Never do this: the first caller's orders go to everyone
+await remember(ctx, "my-orders", 60, () => ctx.pawabase.from("orders").all());
+
+// Right: one for each person
+await remember(ctx, `my-orders:${ctx.user.id}`, 60, () => ctx.pawabase.from("orders").all());
+```
+
+<Warning>Whatever you read with `ctx.pawabase` depends on who is asking, since rules apply. Keep it only under a name with the person in it. The cache knows nothing about your rules.</Warning>
+
+### Names made from input
+
+If people choose part of the name, tidy it first. Otherwise `USD`, `usd` and `" usd "` are three entries for one thing, and somebody can fill the cache with nonsense:
+
+```ts
+const currency = String(asked).trim().toUpperCase();
+if (!["NGN", "USD", "GBP"].includes(currency)) return no(422, "unknown_currency");
+const rate = await ctx.cache.get(`rate:${currency}`);
+```
+
+A name has 1 to 500 characters. For something long, such as a whole search, make a short one from it:
+
+```ts
+import { createHash } from "node:crypto";
+
+const key = `search:${createHash("sha256").update(JSON.stringify(filters)).digest("hex")}`;
+```
+
+### A new version of your code
+
+A deploy does **not** empty the cache. If your new code expects another shape, it will meet old values for a while. Put a number in the name and raise it when the shape changes:
+
+```ts
+const key = `report:v2:${day}`;
+```
+
+## How long to keep it
+
+| What | `ttl` |
+| --- | --- |
+| Numbers on a dashboard | 10 to 60 seconds |
+| A list of products | 1 to 5 minutes |
+| Exchange rates, weather | 10 to 60 minutes |
+| A list of countries | A day |
+
+Even ten seconds helps a lot. When a hundred people a second open the same page, a `ttl` of ten turns a thousand queries into one. Start short, and make it longer only when you have a reason.
+
+### Throw it away when it changes
+
+A short `ttl` is simple and often enough. When people must see a change at once, delete the value where the change is made:
+
+```ts set-price.ts
+export default async (req, ctx) => {
+  const { product_id, price } = await req.json();
+  const product = await ctx.admin.from("products").update(product_id, { price });
+
+  await ctx.cache.delete(`product:${product_id}`); // first save, then throw away
+  return product;
+};
+```
+
+The order matters. Throw it away first, and another call can read the old price and keep it again before you save the new one.
+
+If the table changes in many places, let [an event](/functions/events) do it. One function that runs on `products.updated` covers them all:
+
+```ts forget-product.ts
+export default async (req, ctx) => {
+  await ctx.cache.delete(`product:${ctx.event.data.record.id}`);
+};
+```
+
+Keep a `ttl` as well. It is the net underneath, for the change you did not think of.
+
+You cannot delete by a pattern, such as everything that begins with `products:`. Put a number in the names, and count it up:
+
+```ts
+const round = (await ctx.cache.get("products:round")) ?? 0;
+const list = await ctx.cache.get(`products:${round}:${page}`);
+
+// when anything changes, all old names are out of use at once
+await ctx.cache.increment("products:round");
+```
+
+## When it runs out and everybody asks
+
+At the moment a popular value runs out, many calls find nothing, and all of them do the slow work at the same time. For a cheap query that does no harm. For a slow or paid service, let one of them go first:
+
+```ts
+async function rememberOnce(ctx, key: string, ttl: number, make: () => Promise<unknown>) {
+  const kept = await ctx.cache.get(key);
+  if (kept && kept.fresh_until > Date.now()) return kept.value;
+
+  // the first to count becomes 1, and does the work
+  const turn = await ctx.cache.increment(`${key}:turn`, { ttl: 30 });
+  if (kept && turn > 1) return kept.value; // somebody is on it: the old one will do
+
+  const value = await make();
+  await ctx.cache.set(key, { value, fresh_until: Date.now() + ttl * 1000 }, { ttl: ttl * 10 });
+  await ctx.cache.delete(`${key}:turn`);
+  return value;
+}
+```
+
+The value is kept ten times as long as it counts as fresh. While one call fetches a new one, the others hand out the old one. People get an answer at once, even if the other service is slow.
+
+It has a second use. If the service is down, an old rate is often better than none:
+
+```ts
+try {
+  return await freshRate(currency);
+} catch (error) {
+  const old = await ctx.cache.get(`rate:old:${currency}`);
+  if (old === null) throw error;
+  console.warn("The rates service is down, using an old rate", currency);
+  return old;
+}
+```
+
+## Count
+
+`increment` adds one and gives back the new number.
+
+```ts
+const seen = await ctx.cache.increment("page:home"); // 1, 2, 3, …
+await ctx.cache.increment("stock-checks", { by: 5 });
+await ctx.cache.increment("open-chats", { by: -1 });
+```
+
+Why not `get`, add one, and `set`? Two calls at the same moment would both read 7 and both write 8. `increment` does it in one step, so two calls never get the same number.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `by` | `1` | How much to add. A whole number, and below zero takes away. |
+| `ttl` | 30 days | When the count starts over, in seconds |
+
+The `ttl` counts from the **first** call and later calls do not move it. So with a `ttl` of 60, the count covers one minute and then begins again at 1. That small detail is what makes the next part work.
+
+<Note>A count here is good for limits and rough numbers. For something you bill or report, count rows in [a table](/functions/sql).</Note>
+
+## Limit callers
+
+Somebody writes a script that calls your function a thousand times a minute. Perhaps they are guessing coupon codes. Perhaps each call costs you money at another service. With a counter you can say "five a minute, no more":
+
+```ts ask.ts
+export default async (req, ctx) => {
+  const asked = await ctx.cache.increment(`ask:${ctx.user.id}`, { ttl: 60 });
+  if (asked > 5) {
+    return Response.json(
+      { error: "slow_down", message: "Wait a minute, then try again." },
+      { status: 429, headers: { "retry-after": "60" } },
+    );
+  }
+
+  // the dear part
+};
+```
+
+Put it right at the top, before anything that costs time.
+
+`429` means "too many requests", and `retry-after` says how many seconds to wait. The SDKs know both:
+
+<CodeGroup>
+```js JavaScript
+import { RateLimitError } from "@pawabase/client";
+
+try {
+  await pawabase.functions.call("ask", { question });
+} catch (error) {
+  if (error instanceof RateLimitError) {
+    showWait(error.retryAfter); // 60
+  } else {
+    throw error;
+  }
+}
+```
+
+```python Python
+from pawabase.errors import RateLimitedError
+
+try:
+    pawabase.functions.call("ask", {"question": question})
+except RateLimitedError as error:
+    print(error.message)
+```
+
+```bash HTTP
+# HTTP/1.1 429 Too Many Requests
+# retry-after: 60
+# { "error": "slow_down", "message": "Wait a minute, then try again." }
+```
+</CodeGroup>
+
+The SDKs also wait and try again by themselves. JavaScript does so up to two times, unless `retry-after` is over 30 seconds: then it throws at once, as here. Python waits up to eight times, for at most 20 seconds each, so a script in Python may seem to hang when it is only being patient.
+
+Each of these tries counts as well. When a person should hear "no" straight away, answer with `409` or `403` in place of `429`. The SDKs do not repeat those.
+
+### By whom to count
+
+| Who calls | Count by |
+| --- | --- |
+| People who are signed in | `ctx.user.id` |
+| A company | `ctx.user.org` |
+| Visitors | Their address, `req.headers.get("x-forwarded-for")` |
+| Everyone together | A fixed name, to protect a service behind it |
+
+Pawabase fills in `x-forwarded-for` itself, so a caller cannot make one up. On your own server behind a proxy, set `TRUSTED_PROXIES` in [the settings](/host/settings), or everybody will seem to have the address of the proxy.
+
+Be generous with addresses. A whole school or a mobile network can share one. Count by the person whenever you can.
+
+### Two limits at once
+
+A short one stops a burst, a long one stops patience:
+
+```ts
+async function within(ctx, name: string, limits: [most: number, seconds: number][]) {
+  const counts = await Promise.all(
+    limits.map(([, seconds]) => ctx.cache.increment(`${name}:${seconds}`, { ttl: seconds })),
+  );
+  const over = limits.find(([most], i) => counts[i] > most);
+  return over ? { ok: false, wait: over[1] } : { ok: true, wait: 0 };
+}
+
+const { ok, wait } = await within(ctx, `ask:${ctx.user.id}`, [
+  [5, 60],       // 5 a minute
+  [100, 86_400], // 100 a day
+]);
+if (!ok) {
+  return Response.json(
+    { error: "slow_down", message: "You have reached the limit." },
+    { status: 429, headers: { "retry-after": String(wait) } },
+  );
+}
+```
+
+### What such a limit does not do
+
+The count starts over all at once, so someone can use five calls at the end of one minute and five at the start of the next. It is also lost when the server restarts. Both are fine for keeping things calm. When the limit is worth money, such as a paid plan with 100 reports a month, count in a table:
+
+```ts
+const [used] = await ctx.sql`
+  insert into usage (owner_id, month, reports)
+  values (${ctx.user.id}, to_char(now(), 'YYYY-MM'), 1)
+  on conflict (owner_id, month)
+  do update set reports = usage.reports + 1
+  where usage.reports < 100
+  returning reports`;
+if (!used) return Response.json({ error: "limit_reached" }, { status: 403 });
+```
+
+You do not need a limit of your own for sign-in. [Pawabase has one](/auth/password).
+
+## Do something once
+
+`increment` gives 1 to exactly one caller, which makes it a simple way to say "only the first":
+
+```ts
+const first = (await ctx.cache.increment(`told:${order.id}`, { ttl: 600 })) === 1;
+if (first) await ctx.queue("tell-shop", { order_id: order.id });
+```
+
+If someone presses a button five times in ten minutes, the shop gets one message.
+
+This is good enough for a message, and not for a payment, because the cache can forget. For work that must happen once, use a [unique field](/functions/data#doing-it-twice), or give the job a `key` in [the queue](/queues/overview).
+
+## Cache, table, value or browser?
+
+| Keep it in | Lasts | Shared by | For |
+| --- | --- | --- | --- |
+| A variable in the code | One call | Nobody | Work inside one call |
+| `ctx.cache` | Until its time is up, or a restart | All functions | Copies you can make again |
+| [A table](/database/overview) | For good | Everything | The truth |
+| [A value](/functions/secrets) | Until you change it | All functions | Keys and settings |
+| [A `cache-control` header](/functions/requests#let-browsers-keep-an-answer) | As you say | One browser | The same answer for one visitor |
+
+The last one goes well with `ctx.cache`. The browser does not ask at all for a minute, and when it does ask, the server has the answer ready.
+
+### More than one server
+
+The cache belongs to one server. Most projects run on one, and there is nothing to think about. If you run several side by side, each has its own. A deleted value may then live on in another until its time is up, and a limit of five becomes five for each server. Keep the times short, and count in a table when it matters.
+
+## Use it from your app
+
+The app does not see the cache. It calls a function that has one. From a server with a cache of its own, such as Next.js, you can add a second layer.
+
+### Next.js
+
+```tsx app/page.tsx
+import { unstable_cache } from "next/cache";
+import { pawabase } from "@/lib/pawabase";
+
+const topProducts = unstable_cache(
+  () => pawabase.functions.call<{ name: string; sold: number }[]>("top-products"),
+  ["top-products"],
+  { revalidate: 60 },
+);
+
+export default async function Home() {
+  const top = await topProducts();
+  return <ol>{top.map((p) => <li key={p.name}>{p.name}</li>)}</ol>;
+}
+```
+
+The times add up. With 60 seconds here and 60 in the function, a number can be two minutes old.
+
+### React
+
+```tsx Ask.tsx
+import { useEffect, useState } from "react";
+import { RateLimitError } from "@pawabase/client";
+import { pawabase } from "./pawabase";
+
+export function Ask() {
+  const [wait, setWait] = useState(0);
+  const [answer, setAnswer] = useState("");
+
+  useEffect(() => {
+    if (wait <= 0) return;
+    const timer = setTimeout(() => setWait(wait - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [wait]);
+
+  async function ask() {
+    try {
+      const { text } = await pawabase.functions.call<{ text: string }>("ask", {
+        question: "What goes with a brown bag?",
+      });
+      setAnswer(text);
+    } catch (error) {
+      if (error instanceof RateLimitError) setWait(error.retryAfter ?? 60);
+      else setAnswer("Something went wrong.");
+    }
+  }
+
+  return (
+    <>
+      <button onClick={ask} disabled={wait > 0}>
+        {wait > 0 ? `Again in ${wait} s` : "Ask"}
+      </button>
+      <p>{answer}</p>
+    </>
+  );
+}
+```
+
+### FastAPI
+
+```python main.py
+from fastapi import FastAPI, HTTPException
+from pawabase.errors import RateLimitedError
+
+app = FastAPI()
+
+@app.post("/ask")
+async def ask(question: str):
+    try:
+        return await pawabase.functions.call("ask", {"question": question})
+    except RateLimitedError as error:
+        raise HTTPException(429, error.message, headers={"retry-after": "60"}) from error
+```
+
+Here `pawabase` is an `AsyncPawabase` made once, when the app starts. The SDK waits a while before it raises this, as described above.
+
+## Options
+
+| Call | Options | Gives back |
+| --- | --- | --- |
+| `ctx.cache.get(key)` | | The value, or `null` |
+| `ctx.cache.set(key, value, { ttl })` | `ttl` in seconds, 30 days unless you say so | Nothing |
+| `ctx.cache.delete(key)` | | Nothing |
+| `ctx.cache.increment(key, { by, ttl })` | `by` is 1 unless you say so. `ttl` counts from the first call. | The new number |
+
+All four need `await`. A `ttl` below one second counts as one, and above 30 days as 30 days.
+
+## A full example
+
+Prices in another currency. The rates come from a paid service, so they are kept for an hour, with an older copy in case the service is down. Visitors may call it without signing in, so callers are limited by address.
+
+```ts convert.ts
+const CURRENCIES = ["USD", "GBP", "EUR"];
+
+const no = (status: number, error: string, message: string, headers = {}) =>
+  Response.json({ error, message }, { status, headers });
+
+async function rateTo(currency: string, ctx): Promise<number> {
+  const kept = await ctx.cache.get(`rate:${currency}`);
+  if (kept !== null) return kept;
+
+  try {
+    const answer = await fetch(`https://rates.example.com/NGN/${currency}`, {
+      headers: { authorization: `Bearer ${ctx.env.RATES_KEY}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!answer.ok) throw new Error(`The rates service said ${answer.status}`);
+    const { rate } = await answer.json();
+
+    await Promise.all([
+      ctx.cache.set(`rate:${currency}`, rate, { ttl: 3600 }),          // an hour
+      ctx.cache.set(`rate:old:${currency}`, rate, { ttl: 7 * 86_400 }), // a week, just in case
+    ]);
+    return rate;
+  } catch (error) {
+    const old = await ctx.cache.get(`rate:old:${currency}`);
+    if (old === null) throw error;
+
+    console.warn("Using an old rate", currency, String(error));
+    await ctx.cache.set(`rate:${currency}`, old, { ttl: 60 }); // ask again in a minute
+    return old;
+  }
+}
+
+export default async (req, ctx) => {
+  // 1. Not too often
+  const who = ctx.user?.id ?? req.headers.get("x-forwarded-for");
+  const calls = await ctx.cache.increment(`convert:${who}`, { ttl: 60 });
+  if (calls > 60) {
+    return no(429, "slow_down", "Wait a minute, then try again.", { "retry-after": "60" });
+  }
+
+  // 2. Something we know
+  const query = new URL(req.url).searchParams;
+  const currency = (query.get("currency") ?? "").trim().toUpperCase();
+  if (!CURRENCIES.includes(currency)) {
+    return no(422, "unknown_currency", `Choose ${CURRENCIES.join(", ")}.`);
+  }
+
+  // 3. The products follow the caller's rules, so they are not kept
+  const [rate, { data }] = await Promise.all([
+    rateTo(currency, ctx),
+    ctx.pawabase.from("products").eq("in_stock", true).order("name").perPage(50),
+  ]);
+
+  return data.map((p) => ({
+    id: p.id,
+    name: p.name,
+    price: Math.round(p.price * rate * 100) / 100,
+    currency,
+  }));
+};
+```
+
+<CodeGroup>
+```js JavaScript
+const products = await pawabase.functions.call("convert", undefined, {
+  method: "GET",
+  query: { currency: "USD" },
+});
+```
+
+```python Python
+products = pawabase.functions.call(
+    "convert", method="GET", params={"currency": "USD"}
+)
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/convert?currency=USD" -H "apikey: $PAWABASE_KEY"
+```
+</CodeGroup>
+
+```json
+[
+  { "id": "83dd18a4-…", "name": "Leather bag", "price": 29.25, "currency": "USD" },
+  { "id": "1b7e…", "name": "Belt", "price": 7.8, "currency": "USD" }
+]
+```
+
+Go through it with the one rule in mind. With an empty cache it asks the service and is right. With a full one it is quick. With the service down it uses a rate from last week and says so in the logs. Only when both are missing does it fail.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| One value | 256 KB, as JSON |
+| The whole cache | 32 MB |
+| A name | 500 characters |
+| Longest time | 30 days |
+| Numbers for `by` | Whole numbers |
+
+When the cache is full, values whose time is up go first, then those that nobody has used for longest, until a quarter of it is free.
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="A value is gone early">
+    **Cause:** the server started again, or the cache was full.
+
+    **Fix:** nothing, if your function can make it again. If it cannot, keep it in a table.
+  </Accordion>
+  <Accordion title="People see someone else's data">
+    **Cause:** something personal was kept under a name without the person in it.
+
+    **Fix:** add `ctx.user.id` to the name now, and change its first part so that the old values are out of use.
+  </Accordion>
+  <Accordion title="The old answer stays after a change">
+    **Cause:** the copy lives until its `ttl` is over. A deploy does not empty the cache.
+
+    **Fix:** delete the value where the change is made, or use a shorter `ttl`.
+  </Accordion>
+  <Accordion title="It never finds anything">
+    **Cause:** the name is different each time, for example because it has the time in it. Or an `await` is missing before `set`, and the function ended before the value was saved.
+
+    **Fix:** log the name, and `await` every call.
+  </Accordion>
+  <Accordion title="Zero or false is made anew each time">
+    **Cause:** `if (kept)` treats them as missing.
+
+    **Fix:** compare with `null`: `if (kept !== null)`.
+  </Accordion>
+  <Accordion title="The cache takes values of up to 256 KB">
+    **Cause:** the value is too large.
+
+    **Fix:** keep only the fields you need, one entry for each page, or a file in [a bucket](/files/overview).
+  </Accordion>
+  <Accordion title="A value in the cache is not a whole number">
+    **Cause:** `increment` was used on a name that holds something else.
+
+    **Fix:** use separate names for counts and for values.
+  </Accordion>
+  <Accordion title="Everyone is limited at once">
+    **Cause:** all visitors seem to have one address, because a proxy stands in front of your server.
+
+    **Fix:** set `TRUSTED_PROXIES`, and count by `ctx.user.id` where you can.
+  </Accordion>
+  <Accordion title="The limit never ends">
+    **Cause:** `increment` was called with no `ttl`, so the count lasts 30 days. Adding one now does not change a count that has begun.
+
+    **Fix:** add the `ttl`, and delete the old count or change its name.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="npm packages" icon="/icons/files.svg" href="/functions/packages">
+    Use code others wrote.
+  </Card>
+  <Card title="Call other services" icon="/icons/functions.svg" href="/functions/fetch">
+    The slow and paid parts worth keeping.
+  </Card>
+  <Card title="Background jobs" icon="/icons/queue.svg" href="/queues/overview">
+    When the slow part can wait.
+  </Card>
+  <Card title="Limits" icon="/icons/settings.svg" href="/functions/limits">
+    Time, memory and sizes.
+  </Card>
+</CardGroup>

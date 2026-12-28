@@ -1,0 +1,211 @@
+---
+title: "Act only once"
+description: "Repeats and arrivals out of order."
+---
+
+Services that send webhooks often send the same message more than once. Networks fail, they do not hear your answer, and they try again. Messages can also arrive in a different order from how they happened. This page is about doing the right thing anyway.
+
+## What Pawabase does for you
+
+When a message has an id from its sender, Pawabase keeps it with the webhook's name. A second message with the same id is answered `200 {"received":true}`, counted as a repeat, and does not run the function.
+
+| `kind` | The id comes from |
+| --- | --- |
+| `standard` | The `webhook-id` or `svix-id` header |
+| `stripe` | `id` in the body |
+| `github` | `x-github-delivery` |
+| `paystack` | A hash of the whole body |
+| `shopify` | `x-shopify-webhook-id` |
+| `slack` | `event_id` |
+| `hmac`, `token` | The header you name in **id_header** |
+| `none` | None, so every arrival runs |
+
+That covers the common case. It does not cover everything.
+
+## What it does not cover
+
+| Case | Why |
+| --- | --- |
+| A replay you ask for | You asked, so it runs |
+| A retry after your function failed half way | The same run tries again |
+| A sender that gives a new id to a repeat | It looks new |
+| A message older than what is kept | 30 days later it is forgotten |
+| Two different messages about one thing | `order.created` and `order.paid` |
+
+So make the function safe to run twice. Then repeats do not matter.
+
+## Safe by design
+
+### Write by a key that cannot be duplicated
+
+If the row has a unique id from the sender, writing with `on_conflict` changes that row instead of adding one. The client has no method for it, so send it as a request.
+
+```js
+await ctx.admin.http.request({
+  method: "POST",
+  path: "/rest/v1/payments",
+  query: { on_conflict: "provider_ref" },
+  body: { provider_ref: event.data.reference, amount: event.data.amount, status: "paid" },
+});
+```
+
+Make `provider_ref` unique in **Database** → the table → **Columns**. Running it five times leaves one row.
+
+### Change only if it is still in the earlier state
+
+```js
+const { data } = await ctx.admin
+  .from("orders")
+  .eq("id", orderId)
+  .eq("status", "waiting")
+  .execute();
+
+if (!data.length) return { already: true };
+await ctx.admin.from("orders").update(orderId, { status: "paid" });
+```
+
+This reads then writes, so two runs at once could both pass. To close that gap, do it in one statement with [SQL](/functions/sql):
+
+```js
+const rows = await ctx.sql`
+  update orders set status = 'paid'
+  where id = ${orderId}::uuid and status = 'waiting'
+  returning id`;
+
+if (!rows.length) return { already: true };
+// only one run ever gets here
+```
+
+Turn on the **SQL** permission for the function. Only the run that changed the row continues, so mail is sent once.
+
+### Never add, always set
+
+Adding is unsafe. Setting is safe.
+
+| Unsafe | Safe |
+| --- | --- |
+| `balance = balance + 500` | Insert a line with a unique reference, and add the lines up |
+| `stock = stock - 1` | Take stock in one statement tied to the order's state |
+| "send a welcome mail" | Send only if `welcomed_at` was empty, and set it in the same statement |
+
+For money, keep a ledger:
+
+```js
+await ctx.sql`
+  insert into ledger (reference, account, amount)
+  values (${event.data.reference}, ${account}, ${event.data.amount})
+  on conflict (reference) do nothing`;
+```
+
+The balance is `sum(amount)`. A repeat changes nothing.
+
+### Guard with a cache key
+
+For work that is not a row, such as a call to another service, remember what you did:
+
+```js
+const key = `sent:${ctx.event.id}`;
+if ((await ctx.cache.increment(key, { ttl: 604800 })) > 1) return { already: true };
+
+await sendTheThing();
+```
+
+`increment` answers `1` only to the first. If `sendTheThing` then fails, the key is already set, so delete it in a `catch` if you want a retry:
+
+```js
+try {
+  await sendTheThing();
+} catch (error) {
+  await ctx.cache.delete(key);
+  throw error;
+}
+```
+
+The cache can be lost on a restart, so use it to avoid annoying repeats, not for money. Use a unique row for money.
+
+## Messages out of order
+
+A later state can arrive first. `subscription.updated` may come before `subscription.created`. Two rules help.
+
+**Compare the time the thing happened.** Many services put it in the body.
+
+```js
+const happened = event.created; // seconds, from the sender
+
+const [row] = (await ctx.admin.from("subscriptions").eq("provider_id", sub.id).execute()).data;
+if (row && row.seen_at >= happened) return { skipped: "older" };
+
+await ctx.admin.http.request({
+  method: "POST",
+  path: "/rest/v1/subscriptions",
+  query: { on_conflict: "provider_id" },
+  body: { provider_id: sub.id, status: sub.status, seen_at: happened },
+});
+```
+
+**Only move forward.** For states that go one way, never go back:
+
+```js
+const RANK = { waiting: 0, paid: 1, sent: 2, received: 3 };
+if (RANK[row.status] >= RANK[next]) return { skipped: true };
+```
+
+**When in doubt, ask.** The message may only say that something changed. Fetch the current thing from the service's API and write that. Whatever order messages arrive in, you end with the truth.
+
+## Retries of your function
+
+A run that throws is tried again: the default is 4 more times, waiting 10 seconds, 30 seconds, 2 minutes and 10 minutes. Each try starts from the beginning. So a function that sends mail on line 3 and fails on line 9 would send the mail again. Put the guarded work after the check, or split it: have one function record the fact, then queue a second to send.
+
+```js
+export default async (req, ctx) => {
+  await record(ctx);                                   // safe to repeat
+  await ctx.queue("send-receipt", { id }, { key: id }); // one job per id
+};
+```
+
+A queued job with a `key` that already exists is not made again. See [queue keys](/queues/keys).
+
+If a message is wrong and can never succeed, return a result instead of throwing. Throwing keeps trying.
+
+## Test that it is safe
+
+Send one message twice with the same signature, then replay it once from **Runs**. Check that there is one row, one mail and one balance change.
+
+```bash
+for i in 1 2 3; do
+  curl -s -X POST "$PAWABASE_URL/webhooks/v1/acme" \
+    -H "content-type: application/json" \
+    -H "x-acme-signature: $SIG" -H "x-acme-delivery: 42" -d "$BODY"
+done
+```
+
+## Limits
+
+| Thing | Limit |
+| --- | --- |
+| Repeats recognised for | As long as the first is kept, 30 days |
+| Default retries | 4 |
+| Job key length | 1 to 200 characters |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Two mails to one buyer">
+    **Why:** two different messages, or a retry after the send. **What to do:** mark it sent in the same statement that decides to send.
+  </Accordion>
+  <Accordion title="Old status overwrites new">
+    **Why:** messages came out of order. **What to do:** compare the time, or only move forward.
+  </Accordion>
+  <Accordion title="Nothing runs on a second test">
+    **Why:** same id, so it is a repeat. **What to do:** change the id, or replay from **Runs**.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="What arrived" icon="/icons/monitor.svg" href="/webhooks/received">Replay safely.</Card>
+  <Card title="Run once" icon="/icons/queue.svg" href="/queues/run-once">The same idea for jobs.</Card>
+  <Card title="SQL in a function" icon="/icons/sql.svg" href="/functions/sql">One-statement changes.</Card>
+  <Card title="Payments" icon="/icons/price.svg" href="/webhooks/paystack">Paystack.</Card>
+</CardGroup>

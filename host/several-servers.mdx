@@ -1,0 +1,221 @@
+---
+title: "More than one server"
+description: "What to share and what to expect."
+---
+
+One server is enough for a long time. When you want to survive a machine failing, or one is no longer enough, several copies of Pawabase can serve one project against one database.
+
+## What they share
+
+| Thing | How |
+| --- | --- |
+| Data, users, rules | The one Postgres database |
+| Background jobs | Taken from the same queue, each job by one copy |
+| Changes to rules and functions | Copies tell each other through the database |
+| Files | Must be in [S3 or R2](/host/s3-r2) |
+
+## What each copy needs
+
+- The same `PAWABASE_SECRET`.
+- The same `PUBLIC_URL`.
+- The same `DATABASE_URL`.
+- The same `S3_*` settings.
+- The same version.
+
+A copy with a different secret cannot open sealed values. A copy with files on its own disk will not find the others' files.
+
+## A simple shape
+
+```
+        load balancer  (HTTPS)
+          /        \
+   pawabase 1     pawabase 2
+          \        /
+        managed Postgres      + S3 bucket
+```
+
+The database becomes the thing that must not fail. Use a managed Postgres with a standby, or plan for restoring it.
+
+## The load balancer
+
+- Send traffic to both and check `/healthz`.
+- Allow long-lived connections for [realtime](/realtime/overview): no short idle timeouts.
+- Allow uploads large enough for your files.
+- Set `TRUSTED_PROXIES=1` so addresses are real.
+
+With a proxy that drops idle connections after 60 seconds, live screens reconnect each minute. Raise the timeout.
+
+## Things that count per copy
+
+| Thing | Effect |
+| --- | --- |
+| `RATE_PER_MINUTE` | Each copy counts its own, so the total can be up to the number of copies times the limit |
+| `ctx.cache` in functions | Check how it behaves across copies before relying on it |
+| Database connections | Each copy opens its own, so add them up |
+
+For a strict limit, count in the database, not in memory.
+
+## Deploy without downtime
+
+1. Update one copy.
+2. Wait until it is healthy.
+3. Update the next.
+
+Database changes run when a new version starts. Going back needs the backup from before, so take one first. See [updates](/host/updates).
+
+## Is it worth it?
+
+| Reason | Verdict |
+| --- | --- |
+| A machine failing must not take you down | Yes |
+| You are short of processor | Try a bigger machine first |
+| You want to deploy without a pause | Yes |
+| The database is the slow part | No, fix the queries |
+
+One bigger server is simpler than two. Pick two when being down costs more than running two.
+
+## Test it
+
+Stop one copy and watch the other. Make a live screen and a queued job, and check both carry on.
+
+```bash
+docker stop pawabase-2
+```
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Uploads vanish on some requests">
+    **Why:** files are on each disk. **What to do:** move to S3.
+  </Accordion>
+  <Accordion title="Passwords of services stop working on one copy">
+    **Why:** different `PAWABASE_SECRET`. **What to do:** use the same.
+  </Accordion>
+  <Accordion title="Live messages do not reach everyone">
+    **Why:** the copies cannot hear each other. **What to do:** check they use the same database and no transaction pooler sits between.
+  </Accordion>
+</AccordionGroup>
+
+## Set it up, step by step
+
+<Steps>
+  <Step title="Move files to a bucket first">
+Set the `S3_` settings on the one server you have and copy existing files to the bucket. Do this before adding a second copy.
+  </Step>
+  <Step title="Move the database out">
+Use a managed Postgres or one on its own machine. See [your own Postgres](/host/own-postgres).
+  </Step>
+  <Step title="Start the second copy">
+Give it the same `.env`. It waits its turn for database changes and then starts.
+  </Step>
+  <Step title="Add the load balancer">
+Point your domain at it, not at either server.
+  </Step>
+  <Step title="Test">
+Stop one copy and use the app.
+  </Step>
+</Steps>
+
+## The shared settings
+
+Keep one `.env` in one place and copy it to each server, so they cannot drift.
+
+```bash .env
+DATABASE_URL=postgres://pawabase:password@db.internal:5432/pawabase
+PAWABASE_SECRET=the-same-on-every-copy
+PUBLIC_URL=https://api.example.com
+PUBLISHABLE_KEY=pb_pk_example
+SECRET_KEY=pb_sk_example
+TRUSTED_PROXIES=1
+S3_BUCKET=my-files
+S3_REGION=eu-west-1
+S3_ACCESS_KEY=...
+S3_SECRET_KEY=...
+```
+
+## Caddy as the load balancer
+
+```caddyfile
+api.example.com {
+    reverse_proxy 10.0.0.11:8000 10.0.0.12:8000 {
+        health_uri /healthz
+        health_interval 10s
+        fail_duration 30s
+    }
+}
+```
+
+The copies must listen on the private address, not only on `127.0.0.1`. Set `BIND` to the private address and close that port to the internet.
+
+## Nginx as the load balancer
+
+```nginx
+upstream pawabase {
+    server 10.0.0.11:8000 max_fails=3 fail_timeout=30s;
+    server 10.0.0.12:8000 max_fails=3 fail_timeout=30s;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name api.example.com;
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://pawabase;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+## Count the connections
+
+| Copies | Cores each | Connections each | Total, plus the SQL set |
+| --- | --- | --- | --- |
+| 1 | 2 | 8 | 12 |
+| 2 | 2 | 8 | 24 |
+| 3 | 4 | 16 | 72 |
+
+The number per copy is four for each core, between 6 and 24, and the SQL screen keeps about half as many again. A managed database often allows about 100. Set `DATABASE_CONNECTIONS` lower if you are close.
+
+## Schedules and jobs
+
+The queue is in the database, and each job is taken by one copy. You do not need to choose a leader. A job that was being run by a copy that died is tried again, so write jobs that are safe to run twice.
+
+```ts charge.ts
+export default async (req, ctx) => {
+  const { order_id } = await req.json();
+  const order = await ctx.admin.from("orders").get(order_id);
+  if (order.paid_at) return { skipped: true };
+  // charge, then record it
+};
+```
+
+## Database failure
+
+The database is now the one part without a spare. A managed Postgres with a standby switches over in a minute or two. During that time requests fail and copies reconnect when it returns. Ask your provider how long a switch takes, and try one on a test project.
+
+## What not to share
+
+Do not point two different projects at one database. One database is one project. Do not run two versions against the same database for longer than an update takes.
+
+## Limits
+
+| Thing | Note |
+| --- | --- |
+| Realtime connections per person | 50, counted per copy unless you have checked otherwise |
+| Request limit | Counted per copy |
+| Database changes at start | One copy at a time, under a lock |
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Files on S3 or R2" icon="/icons/files.svg" href="/host/s3-r2">Shared files.</Card>
+  <Card title="Your own Postgres" icon="/icons/database.svg" href="/host/own-postgres">Shared database.</Card>
+  <Card title="Behind a proxy" icon="/icons/server.svg" href="/host/nginx-caddy">Sockets and uploads.</Card>
+  <Card title="Watch" icon="/icons/monitor.svg" href="/host/watch">Each copy.</Card>
+</CardGroup>

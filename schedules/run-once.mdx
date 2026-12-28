@@ -1,0 +1,652 @@
+---
+title: "Do the work once"
+description: "Safe when a run happens again."
+---
+
+A schedule can start the same work twice. The server may stop after the work and before the result is written. Someone may press **Run now**. A late start may meet a run you already did by hand. This page is about writing a job so that a second run does no harm.
+
+The clock itself tries to start each due moment once. That is not enough. Your code still has to be safe when the same work arrives again. See also [late, missed and overlapping runs](/schedules/missed-and-overlap).
+
+## A first job that is safe to repeat
+
+This function marks unpaid invoices as overdue. The second run finds nothing left to mark.
+
+```ts mark-overdue.ts
+export default async (req: Request, ctx: any) => {
+  const marked = await ctx.sql`
+    update invoices
+    set status = 'overdue'
+    where status = 'open' and due_at < now()
+    returning id`;
+
+  return { marked: marked.length };
+};
+```
+
+The `where` is the lock. An invoice that is already `overdue` does not match. A second run returns `{ "marked": 0 }`.
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `mark-overdue`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `mark-overdue.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `nobody`.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **SQL**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `mark-overdue` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **My own cron expression** `15 1 * * *`, time zone `Africa/Lagos`. Press **Save**.
+  </Step>
+</Steps>
+
+The SDKs have no method of their own for schedules. Both use their general request call with the secret key.
+
+```json
+{
+  "id": "01KDK1…",
+  "function": "mark-overdue",
+  "kind": "schedule",
+  "cron": "15 1 * * *",
+  "every": null,
+  "timezone": "Africa/Lagos",
+  "enabled": true,
+  "next_at": "2026-12-29T00:15:00Z",
+  "last_run": null
+}
+```
+
+## In Studio
+
+<Steps>
+  <Step title="Open the schedule">
+    Go to **Functions**, then **Schedules**, and press the one you want to try.
+  </Step>
+  <Step title="Run it now">
+    Press **Run now**. Open the run and read what it returned.
+  </Step>
+  <Step title="Run it again">
+    Press **Run now** a second time. A safe job returns a count of 0, or the same summary as before, and does not send a second mail.
+  </Step>
+  <Step title="Look at the rows">
+    Open **Database** and check that each row changed once. A reminder field should be filled, not filled twice.
+  </Step>
+</Steps>
+
+## Why a run can happen twice
+
+| Cause | What you see |
+| --- | --- |
+| The server stopped after the work | The same run starts again, with a higher `attempt` |
+| You pressed **Run now** | A new run, beside the clock |
+| Two schedules start one function | Two runs that can overlap |
+| A retry after a timeout | The first try may have finished the work, then been stopped |
+| You replayed a failed run | A new run with the same data |
+
+The clock queues each due moment with a key of the schedule id and the planned time. That stops two clock looks from starting the same due moment. It does not stop **Run now**, a replay, or a restart.
+
+## Ask how things are
+
+The safest jobs do not remember "I ran today". They look at the rows:
+
+```ts
+const rows = await ctx.sql`
+  select id from parcels
+  where delivered_at is not null and thanked_at is null
+  order by id
+  limit 100`;
+```
+
+A parcel that was thanked no longer matches. A parcel that arrived while the server was off still matches.
+
+Jobs that are not safe:
+
+```ts
+// Adds 1 every time, even when the run is a repeat
+await ctx.sql`update stats set visits = visits + 1 where day = current_date`;
+
+// Sends to everyone, every time
+const people = await ctx.sql`select email from members`;
+```
+
+## Write down that you did it
+
+When the work is a mail, a charge, or a call to another service, the row needs a field that says it was done.
+
+```ts thank-one.ts
+export default async (req: Request, ctx: any) => {
+  const { parcel_id } = await req.json();
+  const parcel = await ctx.admin.from("parcels").maybeGet(parcel_id);
+  if (!parcel || parcel.thanked_at) return { skipped: true };
+
+  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: parcel.email,
+      subject: "Your parcel arrived",
+      text: `Parcel ${parcel.code} was delivered.`,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!sent.ok) throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+
+  await ctx.admin.from("parcels").update(parcel.id, {
+    thanked_at: new Date().toISOString(),
+  });
+  return { sent: true };
+};
+```
+
+Mail from a function goes to `/mail/v1/send` with `fetch`. Keep the secret key as a [value](/functions/secrets). `ctx.admin` cannot call `/mail`.
+
+Two orders, and the harm of each:
+
+| Order | If the run stops in the middle | Harm |
+| --- | --- | --- |
+| Send, then write `thanked_at` | The next try sends again | A second mail |
+| Write `thanked_at`, then send | The next try skips | A missing mail |
+
+For a thank-you, a second mail is a small harm, so send first. For a charge, write first, or use a key the payment service understands.
+
+## A unique row for each piece of work
+
+A table with a unique field is a lock you can see.
+
+```ts
+await ctx.sql`
+  insert into thanks (parcel_id, sent_at)
+  values (${parcel_id}, now())
+  on conflict (parcel_id) do nothing
+  returning parcel_id`;
+```
+
+If the insert returns no row, another run already claimed this parcel. Stop.
+
+This is stronger than reading `thanked_at` and then writing it, because two runs at once can both read empty and both send. The unique insert lets only one of them through.
+
+## Keys on the queue
+
+When a schedule hands work to [the queue](/queues/keys), give each job a key. The same key is queued once.
+
+```ts
+const today = new Date().toISOString().slice(0, 10);
+await ctx.queue("thank-one", { parcel_id }, { key: `${parcel_id}:${today}` });
+```
+
+Pressing **Run now** twice on the same day then hands out nothing new. Tomorrow the key is different, so a parcel that failed today can be tried again.
+
+A key has 1 to 200 characters. An empty key is refused.
+
+## Read the row again
+
+Between the schedule handing out a job and the job running, the world can change. The parcel may have been marked by hand. Always read again at the start of the small job.
+
+```ts
+const parcel = await ctx.admin.from("parcels").maybeGet(parcel_id);
+if (!parcel || parcel.thanked_at) return { skipped: true };
+```
+
+## What a second run should return
+
+Give back a small summary. Then the history tells you whether the second run did work or found nothing.
+
+| First run | Second run | Meaning |
+| --- | --- | --- |
+| `{ "marked": 12 }` | `{ "marked": 0 }` | Safe. Nothing left. |
+| `{ "sent": 12 }` | `{ "sent": 12 }` | Not safe. It sent again. |
+| `{ "handed_out": 40 }` | `{ "handed_out": 40 }` | Maybe safe, if keys stopped the queue. Check the jobs. |
+
+## `ctx.trigger.attempt` is a hint, not a lock
+
+A schedule run carries the try number:
+
+```ts
+export default async (req: Request, ctx: any) => {
+  console.log("try", ctx.trigger.attempt, "run", ctx.trigger.id);
+  // still look at the rows. attempt 1 can still be a repeat of work
+  // that finished after the server stopped writing the result.
+};
+```
+
+`attempt` of 1 does not mean the work has never been done. **Run now**, a replay, and a second schedule on the same function all start at 1. Use `attempt` in logs. Do not skip the claim because `attempt` is 1.
+
+## A throw is tried again. A 4xx is not
+
+When a queued run throws, or answers 500 or more, Pawabase tries it again, up to five tries in all. When it answers 400 to 499, the run is marked failed and is not tried again. The same body would get the same answer.
+
+```ts
+if (!parcel.email) {
+  return Response.json(
+    { error: "no_email", message: "This parcel has no address." },
+    { status: 422 },
+  );
+}
+```
+
+A 422 is right when the data is wrong and another try will not help. A throw is right when mail was down and the next try may work. Either way, the claim on the row still has to make a later try safe.
+
+## Cache is not a lock
+
+`ctx.cache.increment` counts. It does not stop two runs from both sending.
+
+```ts
+// Two runs at once can both read 0 and both send
+const n = await ctx.cache.increment("thanks:" + parcel_id, { ttl: 86400 });
+if (n > 1) return { skipped: true };
+```
+
+The cache can also expire, or be lost when you change a value. Use a unique row, or an `update … where … is null returning`. Keep the cache for counts and short answers. See [Cache and counters](/functions/cache).
+
+## Claim inside one statement
+
+Reading a row, then writing it, leaves a gap. Two runs can both read empty.
+
+```ts
+const claimed = await ctx.sql`
+  update parcels
+  set thanked_at = now()
+  where id = ${parcel_id} and thanked_at is null
+  returning id, email, code`;
+
+if (!claimed.length) return { skipped: true };
+```
+
+`returning` gives you the row only if this run won. The second run gets an empty list and stops.
+
+`ctx.admin.from("parcels").update` is fine for a write you already own. For a claim, prefer SQL with `sql: true`, because the `where` and the write are one statement.
+
+## A unique insert as the claim
+
+When the work is not a field on the row itself, write a second table.
+
+<Steps>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `thanks`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `parcel_id` (**UUID**, unique, linked to `parcels`), `sent_at` (**Date & time**).
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+</Steps>
+
+Then, in the function:
+
+```ts
+const claimed = await ctx.sql`
+  insert into thanks (parcel_id)
+  values (${parcel_id})
+  on conflict (parcel_id) do nothing
+  returning parcel_id`;
+
+if (!claimed.length) return { skipped: true };
+```
+
+If mail then fails, delete the thanks row, or the next try will skip a parcel that never got a mail.
+
+## What the clock key does not cover
+
+The clock queues each due moment with a key of the schedule id and the planned Unix time. Two clock looks cannot start the same due moment.
+
+That key does not cover:
+
+| Start | Key |
+| --- | --- |
+| The clock, one due time | Yes. One run |
+| **Run now** | No. A new run each press |
+| Replay of a failed run | No. A new run with the same data |
+| A second schedule on the same function | No. A different schedule id |
+| `ctx.queue` without a `key` | No. Each call is a new job |
+
+So the function, not the clock, is what makes the work safe.
+
+## Keys on jobs the schedule hands out
+
+`ctx.queue` takes `key`. The same key for the same function is queued once while that job still exists.
+
+```ts
+await ctx.queue(
+  "thank-one",
+  { parcel_id },
+  { key: `thank:${parcel_id}`, retries: 4 },
+);
+```
+
+If the job is already waiting or running, the call returns the id of that job. After the job has finished, the same key can be used again. For a daily notice, put the day in the key. For a once-ever notice, use the row id alone.
+
+`retries` is how many extra tries after the first. The default is 4, so 5 tries in all. The most is 20.
+
+## Follow the runs
+
+<CodeGroup>
+```js JavaScript
+const { data } = await admin.http.request({
+  path: "/functions/v1/manage/runs",
+  query: { function: "mark-overdue", started_by: "schedule", per_page: 10 },
+});
+
+for (const run of data) {
+  const one = await admin.http.request({
+    path: `/functions/v1/manage/runs/${run.id}`,
+  });
+  console.log(one.created_at, one.attempts, one.result);
+}
+```
+
+```python Python
+answer = admin.request(
+    "GET",
+    "/functions/v1/manage/runs",
+    params={"function": "mark-overdue", "started_by": "schedule", "per_page": 10},
+)
+
+for run in answer["data"]:
+    one = admin.request("GET", f"/functions/v1/manage/runs/{run['id']}")
+    print(one["created_at"], one["attempts"], one["result"])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/runs?function=mark-overdue&started_by=schedule&per_page=10" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+```json
+{
+  "id": "01KDK2…",
+  "kind": "job",
+  "target": "mark-overdue",
+  "state": "done",
+  "started_by": "schedule",
+  "attempts": 2,
+  "max_attempts": 5,
+  "result": { "status": 200, "body": { "marked": 0 } },
+  "payload": { "data": null, "schedule": "01KDK1…" }
+}
+```
+
+`attempts` of 2 means this run was tried again. If the body says `marked: 0`, the first try already did the work, and the second try was safe.
+
+## Replay a run
+
+A failed run can be started again with the same data. That is another reason the work must be safe.
+
+<Steps>
+  <Step title="Run it again">
+    Open **Functions**, then **Runs**, pick the run and press **Replay**.
+  </Step>
+</Steps>
+
+```json
+{ "id": "01KDK3…" }
+```
+
+A call that someone waited for cannot be replayed. A run that is still waiting or running cannot be replayed either.
+
+## In React
+
+Staff can press a button that asks your server to run the schedule. Your server holds the secret key.
+
+```jsx
+async function runAgain(scheduleId) {
+  const answer = await fetch(`/api/schedules/${scheduleId}/run`, { method: "POST" });
+  const { id } = await answer.json();
+  return id;
+}
+```
+
+## In Next.js
+
+```ts
+// app/api/schedules/[id]/run/route.ts
+export async function POST(
+  _req: Request,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const { id } = await params;
+  const answer = await fetch(
+    `${process.env.PAWABASE_URL}/functions/v1/manage/functions/mark-overdue/triggers/${id}/run`,
+    { method: "POST", headers: { apikey: process.env.PAWABASE_SECRET_KEY! } },
+  );
+  return Response.json(await answer.json(), { status: answer.status });
+}
+```
+
+## In Node
+
+A script that runs the job twice and checks the second count:
+
+<Steps>
+  <Step title="Run it now">
+    Open `mark-overdue` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+```js
+const first = await runOnce(schedule.id);
+const second = await runOnce(schedule.id);
+console.log(first.result, second.result);
+```
+
+## In FastAPI
+
+```python
+import os
+import httpx
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.post("/internal/mark-overdue/{schedule_id}")
+def run_mark(schedule_id: str):
+    answer = httpx.post(
+        f"{os.environ['PAWABASE_URL']}/functions/v1/manage/functions/"
+        f"mark-overdue/triggers/{schedule_id}/run",
+        headers={"apikey": os.environ["PAWABASE_SECRET_KEY"]},
+    )
+    answer.raise_for_status()
+    return answer.json()
+```
+
+## A full example
+
+A clinic sends a form to each patient the day after a visit. The schedule runs every morning. Some visits are entered late. A restart must not send the form twice.
+
+The table `visits` has `id`, `patient_email`, `visited_on`, and `form_sent_at`.
+
+```ts send-forms.ts
+export default async (req: Request, ctx: any) => {
+  const visits = await ctx.sql`
+    select id from visits
+    where form_sent_at is null
+      and visited_on < (now() at time zone 'Africa/Lagos')::date
+    order by id
+    limit 500`;
+
+  const day = new Date().toISOString().slice(0, 10);
+  for (const visit of visits) {
+    await ctx.queue("send-form", { visit_id: visit.id }, { key: `${visit.id}:${day}` });
+  }
+  return { handed_out: visits.length };
+};
+```
+
+```ts send-form.ts
+export default async (req: Request, ctx: any) => {
+  const { visit_id } = await req.json();
+
+  const claimed = await ctx.sql`
+    update visits
+    set form_sent_at = now()
+    where id = ${visit_id} and form_sent_at is null
+    returning id, patient_email, visited_on`;
+
+  if (!claimed.length) return { skipped: true };
+
+  const visit = claimed[0];
+  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: visit.patient_email,
+      subject: "A short form after your visit",
+      text: "Please fill in the form in the app. It takes two minutes.",
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!sent.ok) {
+    await ctx.sql`
+      update visits set form_sent_at = null where id = ${visit_id}`;
+    throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+  }
+
+  return { sent: true };
+};
+```
+
+Here the claim comes first, so two jobs cannot both send. If mail fails, the claim is cleared and the throw asks for another try. A missing mail is worse than a rare double, and the clear makes the retry possible.
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `send-form`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `send-form.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data** and **SQL**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `send-forms`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `send-forms.ts` and press **Deploy**.
+  </Step>
+  <Step title="Add the schedule">
+    Open `send-forms` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **My own cron expression** `20 8 * * *`, time zone `Africa/Lagos`. Press **Save**.
+  </Step>
+</Steps>
+
+Press **Run now** twice. The second run of `send-forms` may hand out the same visit ids, but the keys stop a second job on the same day. `send-form` skips a visit that is already claimed.
+
+## Check a second run from a script
+
+A small Node script can start the schedule twice and fail if the second run did new work.
+
+```js
+async function wait(id) {
+  for (;;) {
+    const run = await admin.http.request({ path: `/functions/v1/manage/runs/${id}` });
+    if (run.state === "done" || run.state === "failed") return run;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+const first = await start(schedule.id);
+const second = await start(schedule.id);
+if (second.result?.body?.marked !== 0) {
+  throw new Error("The second run marked rows again");
+}
+console.log(first.result.body, second.result.body);
+```
+
+There is no SDK method for schedules or runs.
+
+```python
+import time
+def wait(run_id):
+    while True:
+        run = admin.request("GET", f"/functions/v1/manage/runs/{run_id}")
+        if run["state"] in ("done", "failed"):
+            return run
+        time.sleep(0.4)
+first = start(schedule["id"])
+second = start(schedule["id"])
+if second["result"]["body"]["marked"] != 0:
+    raise SystemExit("The second run marked rows again")
+print(first["result"]["body"], second["result"]["body"])
+```
+
+## Options that change how repeats behave
+
+| Option | Where | Effect on a repeat |
+| --- | --- | --- |
+| `data` | The schedule | Same body on every run. Put a day or a batch name in it if the key needs one |
+| `every` / `cron` | The schedule | A slower rhythm gives a long run time to finish |
+| `enabled` | The schedule | Off stops the clock. **Run now** still works |
+| `timeout` | The function | 1 second up to the server limit. A longer timeout does not make a repeat safe |
+| `sql` | The function | Needed for a claim with `update … returning` |
+| `admin` | The function | Needed for `ctx.admin` reads and writes |
+| Queue `key` | `ctx.queue` | 1 to 200 characters. Same key, one job |
+| Queue `retries` | `ctx.queue` | Extra tries after the first. Default 4, most 20 |
+| Unique column | The table | Two claims cannot both win |
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Clock key for one due moment | One run |
+| Queue key | 1 to 200 characters |
+| Tries of one run | 5 in all |
+| Time of one run | 30 seconds by default |
+| History | 7 days, and 30 days if it failed |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="People got two mails">
+    The job sent before it wrote down that it had sent, and the run was tried again. Write a claim first, or accept a rare double for a small notice.
+  </Accordion>
+  <Accordion title="The second Run now sent nothing, and that was wrong">
+    The queue key still held today's work. Change the key if you mean to send a correction, for example by adding `:2`.
+  </Accordion>
+  <Accordion title="409 not_finished">
+    You asked to replay a run that is still waiting or running. Wait until it ends.
+  </Accordion>
+  <Accordion title="409 not_kept">
+    That id is a call someone waited for. What it was sent is not kept, so it cannot be run again.
+  </Accordion>
+  <Accordion title="Mail said 401">
+    `SERVER_KEY` is missing or is a publishable key. It has to start with `pb_sk_`.
+  </Accordion>
+  <Accordion title="The count grows every run">
+    The job adds to a number instead of setting a state. Ask which rows still need the work.
+  </Accordion>
+  <Accordion title="Two jobs sent the same form">
+    Both read `form_sent_at` as empty before either wrote. Claim with an `update … where form_sent_at is null returning`.
+  </Accordion>
+  <Accordion title="Cannot destructure property of null">
+    The schedule has no `data`. Write `(await req.json()) ?? {}`.
+  </Accordion>
+  <Accordion title="The run answered 422 and was not tried again">
+    A status of 400 to 499 is treated as final. Throw, or answer 500, when another try may help. Keep the claim so that try is safe.
+  </Accordion>
+  <Accordion title="Two runs both passed the cache check">
+    `ctx.cache.increment` is not a lock. Claim the row in the database.
+  </Accordion>
+  <Accordion title="409 finished">
+    You asked to cancel a run that had already ended. Nothing more to stop.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Late, missed and overlapping runs" icon="/icons/schedule.svg" href="/schedules/missed-and-overlap">
+    What happens and how to plan for it.
+  </Card>
+  <Card title="The same job once" icon="/icons/queue.svg" href="/queues/keys">
+    Stop doubles with a key.
+  </Card>
+  <Card title="Safe to run twice" icon="/icons/check.svg" href="/queues/run-once">
+    Payments and emails that happen once.
+  </Card>
+  <Card title="Run on an event" icon="/icons/functions.svg" href="/functions/events">
+    The same need, when a row changes.
+  </Card>
+</CardGroup>

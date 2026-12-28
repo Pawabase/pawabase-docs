@@ -1,0 +1,575 @@
+---
+title: "Many companies, one database"
+description: "Keep each company's rows apart."
+---
+
+You build an app for companies: a CRM, a planner, accounts for schools. Acme has its projects and Beta has its own, and nobody at Acme may ever see a single one of Beta's. All of them use the same app and the same tables.
+
+It takes three things. Every row says which company it belongs to. A rule on every table lets people see only the rows of the company they work in. And your app never has to think about it again:
+
+<CodeGroup>
+```js JavaScript
+await pawabase.auth.switchOrg("acme");
+
+const { data } = await pawabase.from("projects").order("name"); // only Acme's
+```
+
+```python Python
+pawabase.auth.refresh_session(org="acme")
+
+page = pawabase.from_("projects").order("name").execute()  # only Acme's
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/rest/v1/projects?sort=name" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+There is no filter in that request. If somebody writes one for Beta, they get an empty list.
+
+This page is about the database side: how to lay out the tables, what to make unique, how to add and move a company, and how to check that nothing leaks. [Organisations](/auth/organizations) is about the companies and their members, and [Rules for organisations](/rules/organisations) goes through every condition.
+
+## One database, or one for each?
+
+| | One project for all | A project for each company |
+| --- | --- | --- |
+| A new company | A row | A new project, set up and paid for |
+| A change to a table | Once | Once for each company |
+| A number over all of them | One query | Ask each, and add up |
+| One company is very busy | The others feel it | They do not |
+| Data must be in a certain country, or on their own server | No | Yes |
+| Good for | Hundreds or thousands of companies | A handful of large ones |
+
+Begin with one for all. Nearly every app of this kind works like that. When a bank wants its own server two years from now, you can [move that one out](#a-company-gets-its-own-project).
+
+## What an organisation is
+
+Pawabase has companies built in. They are called organisations. People can be a member of several, and work in one at a time. Their token says which, and rules compare it with the row.
+
+So you do not make a `companies` table with members in it. Only what is *about* a company and belongs to your app, such as its plan or its colours, goes into a table of yours.
+
+| Value | What it is |
+| --- | --- |
+| `$auth.org_id` | The company the person works in now |
+| `$auth.org_role` | Their role there, such as `owner`, `admin` or `member` |
+| `$auth.org_permissions` | What that role may do |
+| `$auth.org_teams` | Their teams in it |
+
+## 1. A company on every row
+
+<Steps>
+  <Step title="Make the table">
+    In Studio, open **Database** and press **Create table**. Name it **Projects**.
+  </Step>
+  <Step title="Add org_id">
+    Under **Columns**, add `org_id` as **Text (short)**, and switch on **Required** and **Indexed**. Add `name` as **Text (short)**, **Required**.
+  </Step>
+  <Step title="Say who sees what">
+    Under **Access**, set **See the list**, **Open one record**, **Add records** and **Edit records** to **Rows of their organization (org_id)**.
+  </Step>
+  <Step title="Deleting is for a few">
+    For **Delete records**, choose **Custom rules…** with **All of**. Add **Record is in their organization (field)** with `org_id`, and **Has organization role** with `owner, admin`.
+  </Step>
+  <Step title="Create it">
+    Finish the table. Do the same for every other one that holds data of companies.
+  </Step>
+</Steps>
+
+**Required** is what matters most in there. A row without a company belongs to nobody, and is found by accident half a year later.
+
+### On the small tables too
+
+An app has `projects`, `tasks` and `comments`. A task belongs to a project, so the company of a task could be looked up through its project. Do not rely on that. A rule looks at the row in front of it and cannot look into another table.
+
+Put `org_id` on every table:
+
+| Table | Fields |
+| --- | --- |
+| `projects` | `org_id`, `name` |
+| `tasks` | `org_id`, `project_id`, `title` |
+| `comments` | `org_id`, `task_id`, `text` |
+
+It is one more field, and it makes everything else simple: rules, filters, exports, deleting a company.
+
+### They must agree
+
+Now a mistake is possible: a task of Beta in a project of Acme. The rule checks that the task says Beta, and it does. Let the database refuse what does not fit together. In the **SQL editor**, with **Allow writes** on:
+
+```sql
+alter table projects add constraint projects_org_id_id unique (org_id, id);
+
+alter table tasks add constraint tasks_same_org
+  foreign key (org_id, project_id) references projects (org_id, id) on delete cascade;
+```
+
+The task and its project now have to be of the same company, whoever writes them: your app, a function, an import, or you in Studio. The wrong one gets `409 missing_reference`.
+
+`on delete cascade` takes the tasks away together with the project. Leave it out if you do not want that.
+
+## 2. Add a row
+
+Unlike an owner, the company is not filled in for you. Send the one the person works in:
+
+<CodeGroup>
+```js JavaScript
+const orgs = await pawabase.auth.orgs.list();
+const org = orgs.find((one) => one.slug === "acme");
+await pawabase.auth.switchOrg(org.slug);
+
+await pawabase.from("projects").create({ org_id: org.id, name: "New website" });
+```
+
+```python Python
+orgs = pawabase.auth.orgs.list()
+org = next(one for one in orgs if one["slug"] == "acme")
+pawabase.auth.refresh_session(org=org["slug"])
+
+pawabase.from_("projects").create(org_id=org["id"], name="New website")
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/rest/v1/projects" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d "{ \"org_id\": \"$ORG_ID\", \"name\": \"New website\" }"
+```
+</CodeGroup>
+
+The rule for **Add records** checks it. With the id of another company the answer is `403 forbidden`.
+
+So that no page forgets it, put it in one place:
+
+<CodeGroup>
+```js lib/company.js
+import { pawabase } from "./pawabase";
+
+let current = null;
+
+export async function enter(slug) {
+  const org = (await pawabase.auth.orgs.list()).find((one) => one.slug === slug);
+  if (!org) throw new Error("You are not a member of that company.");
+  await pawabase.auth.switchOrg(slug);
+  current = org;
+  return org;
+}
+
+export const company = () => current;
+
+/** Like from(), and new rows belong to the company we are in. */
+export function table(name) {
+  const rows = pawabase.from(name);
+  return {
+    list: () => rows.query(),
+    get: (id, options) => rows.get(id, options),
+    create: (values) => rows.create({ ...values, org_id: current.id }),
+    update: (id, values) => rows.update(id, values),
+    remove: (id) => rows.delete(id),
+  };
+}
+```
+
+```python company.py
+class Company:
+    """What one company sees. New rows belong to it."""
+
+    def __init__(self, pawabase, slug: str):
+        self.org = next(one for one in pawabase.auth.orgs.list() if one["slug"] == slug)
+        pawabase.auth.refresh_session(org=slug)
+        self.pawabase = pawabase
+
+    def rows(self, table: str):
+        return self.pawabase.from_(table)
+
+    def create(self, table: str, **values) -> dict:
+        return self.rows(table).create(**{**values, "org_id": self.org["id"]})
+```
+</CodeGroup>
+
+`org_id` comes last in `create`, so that nothing in `values` can replace it.
+
+### Never change the company of a row
+
+The rule for **Edit records** has to hold before and after a change. Nobody can take a row from Acme to Beta, because afterwards it would not be Acme's. You can also open `org_id` under **Columns** and switch on **Read only**. Then not even a member of both can.
+
+But look at the order of things: a **Read only** field cannot be sent when a row is made either. Use it only if a function makes the rows.
+
+## 3. Unique means unique in a company
+
+Two companies may both have a project called **Website**, and both want invoices that begin at 1. If `number` is **Unique**, the second company cannot make its first invoice, and the message tells them that somebody else has one.
+
+Leave **Unique** off on the field. On the **Indexes** tab, press **Add an index**, choose `org_id` and then `number`, and tick **Unique: no two rows may share these values**.
+
+| Unique alone | Unique with `org_id` |
+| --- | --- |
+| The domain of a company | The number of an invoice |
+| A public address, `acme.example.com` | The name of a project |
+| The key of a payment | The email address of a contact |
+
+### Numbers that count for each company
+
+Every company wants its own 1, 2, 3 without gaps. Keep the last number in a row for each company, and take the next one in the same statement that writes the invoice:
+
+```sql
+create table counters (
+  org_id text not null,
+  name text not null,
+  last bigint not null default 0,
+  primary key (org_id, name)
+);
+```
+
+```ts new-invoice.ts
+export default async (req, ctx) => {
+  const { total, person } = await req.json();
+  if (!ctx.user.org) return Response.json({ message: "Choose a company first." }, { status: 409 });
+
+  const [invoice] = await ctx.sql`
+    with next as (
+      insert into counters (org_id, name, last) values (${ctx.user.org}, 'invoices', 1)
+      on conflict (org_id, name) do update set last = counters.last + 1
+      returning last
+    )
+    insert into invoices (org_id, number, total, person)
+    select ${ctx.user.org}, last, ${total}, ${person} from next
+    returning id::text as id, number::int as number`;
+  return invoice;
+};
+```
+
+Two invoices at the same moment wait for each other for a thousandth of a second and get two numbers. If the invoice is refused, the number is not used up.
+
+## 4. Indexes begin with the company
+
+Every request has a condition you did not write: only this company. So `org_id` goes first in every [index](/database/indexes):
+
+| Request | Index |
+| --- | --- |
+| Projects by name | `org_id`, `name` |
+| Open tasks, oldest first | `org_id`, `status`, `created_at` |
+| Tasks of a project | `org_id`, `project_id` |
+
+With these, a company with 200 projects is as quick on the day you have ten thousand companies as on the day you had one. The others are somewhere else in the index.
+
+## 5. Functions and SQL
+
+`ctx.pawabase` in a function acts for the person who called, with the rules, so it sees one company.
+
+`ctx.admin` and `ctx.sql` see **all of them**. Every query needs the company in it, and it comes from the token:
+
+```ts summary.ts
+export default async (req, ctx) => {
+  const org = ctx.user?.org;
+  if (!org) return Response.json({ message: "Choose a company first." }, { status: 409 });
+
+  return ctx.sql`
+    select p.id, p.name, count(t.id)::int as open
+    from projects p
+    left join tasks t on t.project_id = p.id and t.status = 'open'
+    where p.org_id = ${org}
+    group by p.id, p.name
+    order by open desc`;
+};
+```
+
+| Take the company from | |
+| --- | --- |
+| `ctx.user.org` | Yes. It is in the signed token |
+| The body or the address of the request | **No.** Anyone can write another one there |
+
+This is where companies leak in real life: not in a list, but in a report with a `where` missing. So read every function with **SQL** or **Full access to data** once more with only that question in mind.
+
+[Schedules](/schedules/overview) and [events](/functions/events) have nobody signed in. There the company comes from the row: `ctx.event.data.record.org_id`. A nightly report goes through the companies one by one and puts one [job](/queues/overview) in the queue for each.
+
+## 6. Files
+
+The same idea with the first part of the name:
+
+```text
+org_2x9f/logo.png
+org_7k1c/logo.png
+```
+
+In Studio, open the bucket in **Storage**, and set its rules so that the folder equals `$auth.org_id`. [Rules for files](/rules/files) shows it with every step.
+
+Do not let people choose the first part. Your app puts it there:
+
+<CodeGroup>
+```js JavaScript
+await pawabase.storage.from("documents").upload(`${company().id}/${crypto.randomUUID()}-${file.name}`, file);
+```
+
+```python Python
+from uuid import uuid4
+
+pawabase.storage.from_("documents").upload(f"{company.org['id']}/{uuid4()}-{path.name}", path)
+```
+</CodeGroup>
+
+## 7. A setting for each company
+
+Plan, colours, the address on invoices. Make a table `company_settings` with `org_id` as **Text (short)**, **Required** and **Unique**, and the fields you need.
+
+| Field | Who changes it |
+| --- | --- |
+| `colour`, `address`, `logo` | Owners and admins of the company |
+| `plan`, `seats`, `paid_until` | Only you. **Read only**, or in a table of its own |
+
+A company that can write its own `plan` will put itself on the largest one.
+
+What a plan allows is checked where the thing is made. “Five projects on the small plan” belongs in a function, or in the database:
+
+```sql
+create function check_projects() returns trigger language plpgsql as $$
+declare
+  v_most int;
+begin
+  select most_projects into v_most from company_settings where org_id = new.org_id for update;
+  if v_most is not null and (select count(*) from projects where org_id = new.org_id) >= v_most then
+    raise exception 'Your plan has % projects.', v_most using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+
+create trigger projects_checked before insert on projects
+for each row execute function check_projects();
+```
+
+`for update` makes two people who press at the same time wait for each other. Otherwise both see four, and there are six.
+
+## 8. A new company
+
+What happens when Beta joins? Its organisation is made, and the tables get their first rows: settings, a sample project, a welcome.
+
+Do the second part in a function that listens. When an organisation is made, there is the event `auth.org.created`. Make a function with **SQL** switched on, and on **Triggers** add that name under **When something happens**:
+
+```ts new-company.ts
+export default async (req, ctx) => {
+  const { org_id } = ctx.event.data;
+
+  await ctx.sql`
+    with settings as (
+      insert into company_settings (org_id, plan, most_projects)
+      values (${org_id}, 'small', 5)
+      on conflict (org_id) do nothing
+      returning org_id
+    )
+    insert into projects (org_id, name)
+    select org_id, 'My first project' from settings`;
+};
+```
+
+The project hangs on the settings. If the event comes twice, the second finds the settings and adds nothing.
+
+[Organisations](/auth/organizations) shows how people make a company and [invite others](/auth/invitations).
+
+## 9. A company leaves
+
+They want their data, and then they want it gone.
+
+**Everything of one company**, table by table, as JSON:
+
+```ts export-company.ts
+const TABLES = ["projects", "tasks", "comments", "invoices", "company_settings"];
+
+export default async (req, ctx) => {
+  const org = ctx.user.org;
+  if (!org) return Response.json({ message: "Choose a company first." }, { status: 409 });
+
+  const everything = {};
+  for (const name of TABLES) {
+    // the names come from the list above, never from the request
+    everything[name] = await ctx.sql(`select * from "${name}" where org_id = $1 order by id limit 10000`, [org]);
+  }
+  return new Response(JSON.stringify(everything, null, 2), {
+    headers: { "content-type": "application/json", "content-disposition": 'attachment; filename="export.json"' },
+  });
+};
+```
+
+Under **Who can call it**, choose **Signed-in users**, and check that the person is an owner: `if (ctx.user.orgRole !== "owner")`. For large companies, write a file in the background. [Export your data](/functions/build-export) does that.
+
+**And delete it.** With `on delete cascade` from section 1, the projects take tasks and comments along:
+
+```sql
+delete from projects where org_id = '…';
+delete from invoices where org_id = '…';
+delete from company_settings where org_id = '…';
+```
+
+Then the files under `org_…/`, and then the organisation itself.
+
+### Did you forget a table?
+
+This one lists every table with an `org_id`, so that your list and the truth can be compared:
+
+```sql
+select table_name from information_schema.columns
+where table_schema = 'public' and column_name = 'org_id'
+order by table_name;
+```
+
+And this one lists those *without*. Look at it before every release. Each has to have a good reason:
+
+```sql
+select t.table_name from information_schema.tables t
+where t.table_schema = 'public' and t.table_type = 'BASE TABLE'
+  and not exists (
+    select 1 from information_schema.columns c
+    where c.table_schema = 'public' and c.table_name = t.table_name and c.column_name = 'org_id'
+  )
+order by 1;
+```
+
+## A company gets its own project
+
+Acme has grown and wants a server of its own. Because each row says whose it is, that is a copy with a `where`:
+
+1. Make the new project and bring the [tables](/database/export) over, without rows.
+2. Copy Acme's rows, table by table, in the order in which they point at each other.
+3. Copy the files under Acme's folder.
+4. Bring its [people](/auth/import-people) over.
+5. Send `acme.example.com` to the new project.
+6. After a few weeks, delete Acme's rows from the old one.
+
+Keep the ids as they are. Then nothing that points at anything has to be changed.
+
+## An existing app
+
+You have an app for one company, and now a second one wants it. In this order nothing breaks:
+
+1. Make an organisation for the first company, and make everyone a member.
+2. Add `org_id` to every table. Not **Required** yet.
+3. Fill it: `update projects set org_id = '…' where org_id is null;`
+4. Release an app that sends `org_id` for new rows.
+5. Fill once more, for rows made in between. Then switch on **Required**.
+6. Set the rules under **Access**. Until now everyone saw everything, which was right.
+7. Change what is **Unique**, and the indexes.
+8. Only now let in the second company.
+
+[Change a table](/database/change-a-table) has the details for tables with many rows.
+
+## Check that nothing leaks
+
+Do this with two companies and a person in each. Do it again after every new table.
+
+<CodeGroup>
+```js check.mjs
+import { createClient } from "@pawabase/client";
+
+const { PAWABASE_URL: url, PAWABASE_PROJECT: project, PAWABASE_KEY: apiKey, TEST_PASSWORD: password } = process.env;
+const TABLES = ["projects", "tasks", "comments", "invoices", "company_settings"];
+
+async function person(email, slug) {
+  const client = createClient({ url, project, apiKey });
+  await client.auth.signInWithPassword({ email, password });
+  await client.auth.switchOrg(slug);
+  const org = (await client.auth.orgs.list()).find((one) => one.slug === slug);
+  return { client, org };
+}
+
+const ada = await person("ada@acme.example.com", "acme");
+const tunde = await person("tunde@beta.example.com", "beta");
+let bad = 0;
+
+for (const table of TABLES) {
+  const theirs = await tunde.client.from(table).perPage(200).execute();
+  const mixed = theirs.data.filter((row) => row.org_id !== tunde.org.id);
+  if (mixed.length) { bad++; console.log("LEAK", table, "shows rows of others"); }
+  if (theirs.data.length === 0) console.log("empty, so not checked:", table);
+
+  const [row] = theirs.data;
+  if (row && await ada.client.from(table).maybeGet(row.id)) { bad++; console.log("LEAK", table, "opens by id"); }
+}
+
+console.log(bad ? `${bad} leaks` : "Nothing leaks.");
+process.exit(bad ? 1 : 0);
+```
+
+```python check.py
+import os
+import sys
+
+from pawabase import Pawabase
+
+TABLES = ["projects", "tasks", "comments", "invoices", "company_settings"]
+
+def person(email: str, slug: str):
+    client = Pawabase(os.environ["PAWABASE_URL"], os.environ["PAWABASE_KEY"], project=os.environ["PAWABASE_PROJECT"])
+    client.auth.sign_in_with_password(email=email, password=os.environ["TEST_PASSWORD"])
+    client.auth.refresh_session(org=slug)
+    return client, next(one for one in client.auth.orgs.list() if one["slug"] == slug)
+
+ada, _ = person("ada@acme.example.com", "acme")
+tunde, beta = person("tunde@beta.example.com", "beta")
+bad = 0
+
+for table in TABLES:
+    theirs = tunde.from_(table).per_page(200).execute().data
+    if any(row["org_id"] != beta["id"] for row in theirs):
+        bad += 1
+        print("LEAK", table, "shows rows of others")
+    if not theirs:
+        print("empty, so not checked:", table)
+    elif ada.from_(table).eq("id", theirs[0]["id"]).first():
+        bad += 1
+        print("LEAK", table, "opens by id")
+
+print(f"{bad} leaks" if bad else "Nothing leaks.")
+sys.exit(1 if bad else 0)
+```
+</CodeGroup>
+
+An empty table passes any check. That is why it says so. Put [sample data](/database/seed) for both companies in first.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Organisations in a project | As many as you like |
+| Organisations a person can be in | As many as they like, one at a time |
+| Until a changed role counts | The next token, within ten minutes |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Lists are empty for everyone">
+    **Why:** the person has not chosen a company, so the token has none.
+
+    **What to do:** call `switchOrg` after signing in. For people with one company, do it without asking.
+  </Accordion>
+  <Accordion title="403 when adding a row">
+    **Why:** `org_id` is missing, or is the short name and not the id.
+
+    **What to do:** send `org.id`, not `org.slug`.
+  </Accordion>
+  <Accordion title="already_exists for something nobody can find">
+    **Why:** another company has it, and the field is unique for all.
+
+    **What to do:** [make it unique with org_id](#3-unique-means-unique-in-a-company).
+  </Accordion>
+  <Accordion title="After changing the company, the old rows are still there">
+    **Why:** your app keeps answers it got before.
+
+    **What to do:** empty that memory when the company changes, or put the company's id in the key of everything you keep.
+  </Accordion>
+  <Accordion title="Somebody was removed and still sees rows">
+    **Why:** their token is good for up to ten more minutes.
+
+    **What to do:** sign them out in **Users & sign-in** if it has to be at once. See [Sessions](/auth/sessions).
+  </Accordion>
+  <Accordion title="A report has the numbers of all companies">
+    **Why:** a function with **SQL** has no `where org_id = …`.
+
+    **What to do:** add it, with `ctx.user.org`. Then look for others like it.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Organisations" icon="/icons/teams.svg" href="/auth/organizations">Companies, members and roles.</Card>
+  <Card title="Rules for organisations" icon="/icons/rules.svg" href="/rules/organisations">Each company sees its own.</Card>
+  <Card title="An app for companies" icon="/icons/guides.svg" href="/guides/multi-company">All of it together, from start to end.</Card>
+  <Card title="Switch between companies" icon="/icons/sign-in.svg" href="/auth/org-switcher">The menu at the top of your app.</Card>
+</CardGroup>

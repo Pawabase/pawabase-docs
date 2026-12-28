@@ -1,0 +1,188 @@
+---
+title: "A booking app"
+description: "Times, places and no doubles."
+---
+
+People pick a time and book it, and two people can never get the same one. This guide builds the data, the rules, the one function that guards against doubles, confirmations, reminders and cancelling.
+
+The full walk through every line of the function is in [build: a booking system](/functions/build-booking). This page is the app around it.
+
+## The data
+
+| Table | Columns |
+| --- | --- |
+| `services` | `name`, `minutes` (Integer), `price` (Integer), `active` |
+| `bookings` | `service_id` (Relation), `starts_at` (Date & time), `ends_at`, `owner_id`, `email`, `status` (`booked`, `cancelled`) |
+
+Set **Owner field** to `owner_id` on `bookings`.
+
+| Table | Who |
+| --- | --- |
+| `services` | Read: **Anyone**. Write: role `staff` |
+| `bookings` | Read: owner or `staff`. Create and change: **Only your server** |
+
+```json
+{ "any": ["owner", { "role": "staff" }] }
+```
+
+## No doubles, for good
+
+A check in code can be beaten by two requests at once. The database can refuse overlap itself:
+
+```sql
+create extension if not exists btree_gist;
+
+alter table bookings add constraint bookings_no_overlap
+  exclude using gist (
+    service_id with =,
+    tstzrange(starts_at, ends_at) with &&
+  ) where (status = 'booked');
+```
+
+Run it in the SQL editor with **Allow writes**. If your database does not allow the extension, use a unique index on `(service_id, starts_at)` when slots are fixed:
+
+```sql
+create unique index bookings_slot on bookings (service_id, starts_at) where status = 'booked';
+```
+
+## The function
+
+```js
+export default async (req, ctx) => {
+  const { service_id, starts_at } = await req.json();
+  const service = await ctx.admin.from("services").maybeGet(service_id);
+  if (!service || !service.active) return new Response("No such service", { status: 404 });
+
+  const start = new Date(starts_at);
+  if (!(start > new Date())) return new Response("Pick a time ahead", { status: 422 });
+  const end = new Date(start.getTime() + service.minutes * 60_000);
+
+  try {
+    return await ctx.admin.from("bookings").create({
+      service_id,
+      starts_at: start.toISOString(),
+      ends_at: end.toISOString(),
+      owner_id: ctx.user.id,
+      email: ctx.user.email,
+      status: "booked",
+    });
+  } catch (error) {
+    if (error.status === 409) return new Response("That time was just taken", { status: 409 });
+    throw error;
+  }
+};
+```
+
+Name it `book`, **Signed-in users**, **Full access to data**. The constraint does the real work: the second request fails and is told so.
+
+Check the code that your database returns for the overlap constraint. It may come back as `409` or `400`, so test two bookings of the same time once and adjust.
+
+## Show free times
+
+A function lists slots and removes the taken ones:
+
+```js
+export default async (req, ctx) => {
+  const url = new URL(req.url);
+  const day = url.searchParams.get("day");           // 2027-01-14
+  const service = url.searchParams.get("service");
+
+  const { data: taken } = await ctx.admin.from("bookings")
+    .eq("service_id", service).eq("status", "booked")
+    .gte("starts_at", `${day}T00:00:00Z`).lt("starts_at", `${day}T23:59:59Z`)
+    .execute();
+
+  const busy = new Set(taken.map((b) => new Date(b.starts_at).toISOString()));
+  const slots = [];
+  for (let hour = 9; hour < 17; hour++) {
+    for (const minute of [0, 30]) {
+      const at = new Date(`${day}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00Z`);
+      if (at > new Date() && !busy.has(at.toISOString())) slots.push(at.toISOString());
+    }
+  }
+  return { slots };
+};
+```
+
+It returns times only, never who booked. Make it callable by your apps. The hours are in UTC: adjust for your place.
+
+## The page
+
+<CodeGroup>
+```js JavaScript
+const { slots } = await pawabase.functions.call("free-times", undefined, {
+  method: "GET",
+  query: { day, service },
+});
+
+const booking = await pawabase.functions.call("book", { service_id: service, starts_at: slot });
+```
+
+```python Python
+slots = pawabase.functions.call("free-times", method="GET", params={"day": day, "service": service})
+booking = pawabase.functions.call("book", {"service_id": service, "starts_at": slot})
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/free-times?day=2027-01-14&service=$SERVICE" -H "apikey: $PAWABASE_KEY"
+
+curl -X POST "$PAWABASE_URL/functions/v1/book" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"service_id":"'$SERVICE'","starts_at":"2027-01-14T10:00:00Z"}'
+```
+</CodeGroup>
+
+Show times in the person's own zone:
+
+```js
+new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(slot));
+```
+
+## Mail and reminders
+
+Send a confirmation and schedule a reminder, keeping its id. See [send later](/mail/later). Cancelling: a `cancel-booking` function that checks the person owns it, sets `status` to `cancelled`, and cancels the reminder.
+
+```js
+export default async (req, ctx) => {
+  const { id } = await req.json();
+  const booking = await ctx.admin.from("bookings").maybeGet(id);
+  if (!booking || booking.owner_id !== ctx.user.id) return new Response("Not found", { status: 404 });
+  if (new Date(booking.starts_at) - Date.now() < 3 * 3600_000) {
+    return new Response("Too late to cancel online", { status: 409 });
+  }
+  return ctx.admin.from("bookings").update(id, { status: "cancelled" });
+};
+```
+
+A cancelled booking no longer blocks its slot, because the constraint covers only `booked` rows.
+
+## Staff view
+
+Staff read all bookings by the rule. Live:
+
+```js
+const today = pawabase.realtime.live("bookings", { sort: "starts_at", limit: 100 });
+today.onChange(({ data }) => renderDay(data));
+```
+
+Turn on **Broadcast changes**.
+
+## Test it
+
+| Try | Expect |
+| --- | --- |
+| Book a time | Works |
+| Book the same again | `409` |
+| Two browsers, same moment | Exactly one |
+| Someone else's cancel | `404` |
+| A past time | `422` |
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="The function in depth" icon="/icons/functions.svg" href="/functions/build-booking">Every line.</Card>
+  <Card title="Send later" icon="/icons/mail.svg" href="/mail/later">Reminders.</Card>
+  <Card title="Rules with dates" icon="/icons/rules.svg" href="/rules/time">Windows.</Card>
+  <Card title="Conflicts" icon="/icons/database.svg" href="/database/conflicts">Two at once.</Card>
+</CardGroup>

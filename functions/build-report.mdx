@@ -1,0 +1,798 @@
+---
+title: "Build: a weekly report"
+description: "Numbers in everyone's inbox on Monday."
+---
+
+Every Monday at eight, the team gets a mail: what was sold last week, whether that is more than the week before, and what sold best. Nobody opens a dashboard, and nobody has to remember to send anything.
+
+You build it from three functions:
+
+| Function | What it does | Started by |
+| --- | --- | --- |
+| `make-report` | Works out the numbers and keeps them | A schedule, or staff |
+| `send-report` | Mails one report to one person | The queue |
+| `report-file` | Gives the orders of a week as a CSV file | Staff |
+
+The numbers are kept in a table, so the app can show every report there ever was:
+
+<CodeGroup>
+```js JavaScript
+const { data: reports } = await pawabase.from("reports").order("week", "desc").perPage(12);
+console.log(reports[0].week, reports[0].numbers.total);
+```
+
+```python Python
+reports = pawabase.from_("reports").order("week", "desc").per_page(12).execute()
+print(reports[0]["week"], reports[0]["numbers"]["total"])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/rest/v1/reports?sort=-week&per_page=12" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+## How it goes
+
+<Steps>
+  <Step title="Monday, 08:00 in Lagos">
+    The schedule starts `make-report`.
+  </Step>
+  <Step title="The database adds up">
+    One question for the totals, one for the best sellers, one for the days.
+  </Step>
+  <Step title="The report is kept">
+    One row for each week. Running it again changes that row and adds no other.
+  </Step>
+  <Step title="One mail for each reader">
+    Each is a run of its own. If one address fails, the others still get theirs.
+  </Step>
+</Steps>
+
+## Before you start
+
+You need something to count. This build uses `orders` and `order_items` from [the checkout](/functions/build-checkout):
+
+| Table | Columns used here |
+| --- | --- |
+| `orders` | `id`, `email`, `status`, `total`, `created_at` |
+| `order_items` | `order_id`, `name`, `price`, `quantity` |
+
+`total` and `price` are whole numbers in the smallest unit, so ₦90,000 is `9000000`.
+
+For mail you need [a provider](/mail/overview). `admin` is a client with the secret key, on your server or your own computer.
+
+## 1. Two tables
+
+`reports` keeps the numbers. `report_readers` says who gets them.
+
+<Steps>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `reports`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `week` (**Date**, required, unique), `numbers` (**JSON**, required), `made_at` (**Date & time**, required).
+  </Step>
+  <Step title="Say who may use it">
+    Under **Access**, set **See the list** and **Open one record** to **Custom rules…** matching `["staff"]`.
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+  <Step title="Create the table">
+    Open **Database**, press **Create table** and name it `report_readers`.
+  </Step>
+  <Step title="Add the columns">
+    Under **Columns**, add `email` (**Text (long)**, required, unique), `name` (**Text (long)**), `active` (**Yes / no**, required, default `true`).
+  </Step>
+  <Step title="Say who may use it">
+    Under **Access**, set **See the list**, **Open one record**, **Add records**, **Edit records** and **Delete records** to **Custom rules…** matching `["staff"]`.
+  </Step>
+  <Step title="Finish">
+    Press **Create resource**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```js JavaScript
+await admin.from("report_readers").create({ email: "ada@example.com", name: "Ada" });
+```
+
+```python Python
+admin.from_("report_readers").create(email="ada@example.com", name="Ada")
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/rest/v1/report_readers" \
+  -H "apikey: $PAWABASE_SECRET_KEY" -H "content-type: application/json" \
+  -d '{ "email": "ada@example.com", "name": "Ada" }'
+```
+</CodeGroup>
+
+`week` is the Monday the week began on, and it is unique. That is what makes it safe to run the report twice. `numbers` is JSON, so you can add a number later without changing the table.
+
+`staff` is a role. See [roles](/auth/roles) for how to give it to someone.
+
+## 2. Work out the numbers
+
+Let the database add up. Reading ten thousand orders into a function to sum them is slow, and a function has 64 MB of memory. A sum in SQL sends back one row.
+
+```ts make-report.ts
+const ZONE = "Africa/Lagos";
+
+/** The Monday of the last full week, or of the week that holds the given day. */
+async function whichWeek(day, ctx) {
+  const [found] = day
+    ? await ctx.sql`select date_trunc('week', ${day}::text::date)::date::text as monday`
+    : await ctx.sql`
+        select (date_trunc('week', now() at time zone ${ZONE}) - interval '7 days')::date::text as monday`;
+  return found.monday;
+}
+```
+
+"Last week" depends on where you are. A sale at half past midnight on Monday in Lagos is still Sunday in UTC. So the week is cut in your own time zone and only then turned into moments the table can be compared with:
+
+```ts make-report.ts
+async function count(monday, ctx) {
+  const [totals] = await ctx.sql`
+    with edges as (
+      select (${monday}::text::date)::timestamp at time zone ${ZONE} as start,
+             (${monday}::text::date + 7)::timestamp at time zone ${ZONE} as finish,
+             (${monday}::text::date - 7)::timestamp at time zone ${ZONE} as before
+    )
+    select
+      count(*) filter (where created_at >= start)::int as orders,
+      coalesce(sum(total) filter (where created_at >= start), 0)::float8 as total,
+      count(distinct email) filter (where created_at >= start)::int as buyers,
+      count(*) filter (where created_at < start)::int as orders_before,
+      coalesce(sum(total) filter (where created_at < start), 0)::float8 as total_before
+    from orders, edges
+    where status = 'paid' and created_at >= before and created_at < finish`;
+
+  const best = await ctx.sql`
+    select i.name, sum(i.quantity)::int as sold, sum(i.price * i.quantity)::float8 as total
+    from order_items i
+    join orders o on o.id = i.order_id
+    where o.status = 'paid'
+      and o.created_at >= (${monday}::text::date)::timestamp at time zone ${ZONE}
+      and o.created_at < (${monday}::text::date + 7)::timestamp at time zone ${ZONE}
+    group by i.name
+    order by total desc
+    limit 5`;
+
+  const days = await ctx.sql`
+    select d::date::text as day, count(o.id)::int as orders, coalesce(sum(o.total), 0)::float8 as total
+    from generate_series(${monday}::text::date, ${monday}::text::date + 6, interval '1 day') d
+    left join orders o
+      on o.status = 'paid' and (o.created_at at time zone ${ZONE})::date = d::date
+    group by d
+    order by d`;
+
+  return { ...totals, best, days };
+}
+```
+
+A few things are worth knowing:
+
+| In the query | Why |
+| --- | --- |
+| `created_at >= start and created_at < finish` | Each order falls into exactly one week. `between` would count midnight twice |
+| `filter (where …)` | Two weeks in one pass over the table |
+| `::int` and `::float8` | A sum is a `numeric`, which has to become an ordinary number first |
+| `generate_series` | A day without orders shows up as zero and is not missing |
+| `::text::date` | The value travels as text and becomes a date in the database |
+
+If your orders use another word than `paid`, change it in all three places.
+
+## 3. Keep it, and queue the mails
+
+```ts make-report.ts
+export default async (req, ctx) => {
+  const asked = (await req.json().catch(() => null)) ?? {};
+  if (asked.week && !/^\d{4}-\d{2}-\d{2}$/.test(asked.week)) {
+    return Response.json({ error: "bad_week", message: "Write the week as 2026-12-21." }, { status: 422 });
+  }
+
+  const week = await whichWeek(asked.week, ctx);
+  const numbers = await count(week, ctx);
+
+  // Only looking? Then stop here.
+  if (asked.preview) return { week, numbers };
+
+  const [report] = await ctx.sql`
+    insert into reports (week, numbers) values (${week}::text::date, ${numbers}::jsonb)
+    on conflict (week) do update set numbers = excluded.numbers, made_at = now()
+    returning id::text`;
+
+  const readers = await ctx.sql`select id::text, email from report_readers where active`;
+  for (const reader of readers) {
+    await ctx.queue(
+      "send-report",
+      { report_id: report.id, reader_id: reader.id },
+      { key: `report:${week}:${reader.id}` },
+    );
+  }
+
+  console.log(`Week of ${week}: ${numbers.orders} orders, ${readers.length} readers`);
+  return { week, numbers, readers: readers.length };
+};
+```
+
+The function goes three ways:
+
+| Started with | What happens |
+| --- | --- |
+| Nothing, by the schedule | Last week, kept and sent |
+| `{ "preview": true }` | Last week, only shown |
+| `{ "week": "2026-12-07" }` | The week that holds that day, kept and sent |
+
+The `key` stops a second mail. If the schedule's run fails after three of ten readers and is tried again, the first three are not queued twice.
+
+## 4. Write the mail
+
+One run sends one mail. `ctx.sql` reads the report and the reader, then two small functions turn numbers into words.
+
+```ts send-report.ts
+/** 9000000 becomes ₦90,000 */
+const naira = (kobo) => `₦${Math.round(kobo / 100).toString().replace(/\B(?=(\d{3})+$)/g, ",")}`;
+
+/** How much more or less than the week before. */
+function change(now, before) {
+  if (!before) return now ? "nothing to compare with" : "the same as the week before";
+  const percent = Math.round(((now - before) / before) * 100);
+  if (percent === 0) return "the same as the week before";
+  return `${Math.abs(percent)}% ${percent > 0 ? "more" : "less"} than the week before`;
+}
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const dayName = (day) => DAYS[new Date(`${day}T00:00:00Z`).getUTCDay()];
+
+/** Names come from people, so they must not become HTML. */
+const safe = (text) =>
+  String(text).replace(/[&<>"]/g, (sign) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[sign]);
+```
+
+There is no `Intl` in functions, so `toLocaleString` with a currency does not help. The first line does the commas by hand.
+
+Now the two versions of the mail, one as HTML and one as plain text:
+
+```ts send-report.ts
+function asText(week, n, link) {
+  return [
+    `The week of ${week}`,
+    "",
+    `Sold: ${naira(n.total)}, ${change(n.total, n.total_before)}`,
+    `Orders: ${n.orders}, ${change(n.orders, n.orders_before)}`,
+    `Buyers: ${n.buyers}`,
+    "",
+    "Best sellers",
+    ...n.best.map((item) => `- ${item.name}: ${item.sold} sold, ${naira(item.total)}`),
+    "",
+    `All reports: ${link}`,
+  ].join("\n");
+}
+
+function asHtml(week, n, link) {
+  const most = Math.max(...n.days.map((day) => day.total), 1);
+  const cell = 'style="padding:6px 12px 6px 0"';
+
+  const days = n.days.map((day) => `
+    <tr>
+      <td ${cell}>${dayName(day.day)}</td>
+      <td ${cell} width="200">
+        <div style="background:#111;height:10px;width:${Math.round((day.total / most) * 200)}px"></div>
+      </td>
+      <td ${cell} align="right">${naira(day.total)}</td>
+    </tr>`).join("");
+
+  const best = n.best.map((item) => `
+    <tr>
+      <td ${cell}>${safe(item.name)}</td>
+      <td ${cell} align="right">${item.sold}</td>
+      <td ${cell} align="right">${naira(item.total)}</td>
+    </tr>`).join("");
+
+  return `
+    <div style="font-family:sans-serif;max-width:560px;color:#111">
+      <p style="color:#666">The week of ${week}</p>
+      <h1 style="font-size:32px;margin:0">${naira(n.total)}</h1>
+      <p>${change(n.total, n.total_before)}, from ${n.orders} orders by ${n.buyers} people.</p>
+      <h2 style="font-size:16px">Day by day</h2>
+      <table cellspacing="0">${days}</table>
+      <h2 style="font-size:16px">Best sellers</h2>
+      <table cellspacing="0">${best || "<tr><td>Nothing was sold.</td></tr>"}</table>
+      <p><a href="${link}">See all reports</a></p>
+    </div>`;
+}
+```
+
+The bars are plain boxes with a width. Many mail programs block pictures and leave out newer CSS, and boxes in a table work in all of them.
+
+Then send it:
+
+```ts send-report.ts
+export default async (req, ctx) => {
+  const { report_id, reader_id } = await req.json();
+  const [found] = await ctx.sql`
+    select r.week::text as week, r.numbers, p.email, p.name
+    from reports r, report_readers p
+    where r.id = ${report_id} and p.id = ${reader_id} and p.active`;
+  if (!found) return; // taken off the list in the meantime
+
+  const { week, numbers, email, name } = found;
+  const link = `${ctx.env.APP_URL}/reports/${week}`;
+
+  const answer = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: email,
+      subject: `${naira(numbers.total)} last week`,
+      text: `Hello ${name ?? "there"},\n\n${asText(week, numbers, link)}`,
+      html: asHtml(week, numbers, link),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!answer.ok) throw new Error(`Mail said ${answer.status}: ${await answer.text()}`);
+  console.log(email, (await answer.json()).status);
+};
+```
+
+Throwing is right here. The run is tried again after a wait, up to five times in all, and only for this reader.
+
+<Note>The mail service takes a secret key, and `ctx.admin` does not reach it. So save a secret key of the project as `SERVER_KEY`, and use `fetch`.</Note>
+
+## 5. Deploy
+
+<Steps>
+  <Step title="Save the variables">
+    Open **Functions**, then **Variables**. For `SERVER_KEY`, `APP_URL`, press **New variable**, give the name and your value, and press **Save**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `send-report` and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `send-report.ts` and press **Deploy**.
+  </Step>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `make-report` and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `make-report.ts` and press **Deploy**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```js JavaScript
+import { readFile } from "node:fs/promises";
+const deploy = async (name, access) =>
+await deploy("send-report", ["nobody"]);
+await deploy("make-report", ["staff"]);
+```
+
+```python Python
+import os
+from pathlib import Path
+deploy("send-report", ["nobody"])
+deploy("make-report", ["staff"])
+```
+</CodeGroup>
+
+`send-report` has a role nobody holds, so its address is closed and only the queue starts it. `make-report` is open to staff, who may want to look before Monday.
+
+## 6. Look before you send
+
+<CodeGroup>
+```js JavaScript
+// Signed in as staff
+const { week, numbers } = await pawabase.functions.call("make-report", { preview: true });
+console.log(week, numbers.orders, numbers.total);
+```
+
+```python Python
+# Signed in as staff
+seen = pawabase.functions.call("make-report", {"preview": True})
+print(seen["week"], seen["numbers"]["orders"], seen["numbers"]["total"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/make-report" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $STAFF_TOKEN" \
+  -H "content-type: application/json" -d '{ "preview": true }'
+```
+</CodeGroup>
+
+```json Answer
+{
+  "week": "2026-12-21",
+  "numbers": {
+    "orders": 42,
+    "total": 378000000,
+    "buyers": 35,
+    "orders_before": 36,
+    "total_before": 310500000,
+    "best": [{ "name": "Desk lamp", "sold": 18, "total": 81000000 }],
+    "days": [{ "day": "2026-12-21", "orders": 9, "total": 74000000 }]
+  }
+}
+```
+
+Compare one number with what you know by another way before anyone else sees it. A report that was wrong once is not believed again.
+
+## 7. Put it on a schedule
+
+<Steps>
+  <Step title="Add the schedule">
+    Open `make-report` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **My own cron expression** `0 8 * * 1`, time zone `Africa/Lagos`. Press **Save**.
+  </Step>
+  <Step title="Run it now">
+    Open `make-report` in **Functions**, go to **Triggers**, open the schedule and press **Run now**.
+  </Step>
+</Steps>
+
+"Run now" sends real mails. Put only yourself in `report_readers` until you like what arrives.
+
+Other times you may want:
+
+| `cron` | When |
+| --- | --- |
+| `0 8 * * 1` | Mondays at 08:00 |
+| `0 8 * * 1-5` | Every working day at 08:00 |
+| `30 17 * * 5` | Fridays at 17:30 |
+| `0 7 1 * *` | The first of each month at 07:00 |
+
+A daily or monthly report also needs other edges in the SQL: `date_trunc('day', …)` or `date_trunc('month', …)`.
+
+<Warning>Give the schedule and the SQL the same time zone. Otherwise the schedule may run on Monday morning while the database still thinks it is Sunday.</Warning>
+
+## In Studio
+
+<Steps>
+  <Step title="Create the tables">
+    Under **Database**: `reports` and `report_readers`, both open to `staff` only.
+  </Step>
+  <Step title="Write the functions">
+    Under **Functions**, create `send-report` and `make-report`, paste the code, turn on **SQL** for both and press **Deploy**.
+  </Step>
+  <Step title="Add the variables">
+    `SERVER_KEY` and `APP_URL`, under **Variables**.
+  </Step>
+  <Step title="Try it">
+    In **Try it**, send `{ "preview": true }` to `make-report` and read the answer.
+  </Step>
+  <Step title="Add the schedule">
+    Under **Triggers**, choose a schedule, write `0 8 * * 1` and pick your time zone.
+  </Step>
+</Steps>
+
+## 8. A file with every order
+
+Some readers want the rows, to work with in a spreadsheet. Make the file when somebody asks for it:
+
+```ts report-file.ts
+const ZONE = "Africa/Lagos";
+
+/** Quotes a value, and stops a spreadsheet from reading it as a formula. */
+function field(value) {
+  let text = String(value ?? "");
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+export default async (req, ctx) => {
+  const { week } = await req.json();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(week ?? "")) {
+    return Response.json({ error: "bad_week", message: "Write the week as 2026-12-21." }, { status: 422 });
+  }
+
+  const rows = await ctx.sql`
+    select id::text, to_char(created_at at time zone ${ZONE}, 'YYYY-MM-DD HH24:MI') as at, email, total
+    from orders
+    where status = 'paid'
+      and created_at >= (${week}::text::date)::timestamp at time zone ${ZONE}
+      and created_at < (${week}::text::date + 7)::timestamp at time zone ${ZONE}
+    order by created_at
+    limit 5000`;
+
+  const lines = [
+    ["Order", "Time", "Email", "Total"],
+    ...rows.map((row) => [row.id, row.at, row.email, (row.total / 100).toFixed(2)]),
+  ];
+
+  return new Response(lines.map((line) => line.map(field).join(",")).join("\r\n"), {
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="orders-${week}.csv"`,
+    },
+  });
+};
+```
+
+Deploy it like `make-report`, with `sql` on and `access: ["staff"]`. Then get the file:
+
+<CodeGroup>
+```js JavaScript
+const answer = await fetch(`${PAWABASE_URL}/functions/v1/report-file`, {
+  method: "POST",
+  headers: {
+    apikey: PAWABASE_KEY,
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+  },
+  body: JSON.stringify({ week: "2026-12-21" }),
+});
+const file = await answer.blob();
+```
+
+```python Python
+import httpx
+
+answer = httpx.post(
+    f"{PAWABASE_URL}/functions/v1/report-file",
+    headers={"apikey": PAWABASE_KEY, "authorization": f"Bearer {token}"},
+    json={"week": "2026-12-21"},
+)
+answer.raise_for_status()
+open("orders.csv", "wb").write(answer.content)
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/report-file" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $STAFF_TOKEN" \
+  -H "content-type: application/json" -d '{ "week": "2026-12-21" }' -o orders.csv
+```
+</CodeGroup>
+
+These use plain requests, because the answer is a file and not JSON.
+
+### Put it in the mail
+
+A small file can travel with the mail. Attachments are base64:
+
+```ts send-report.ts
+/** Text to base64, also when it holds letters like é or ₦. */
+function base64(text) {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+const best = ["Product,Sold,Total", ...numbers.best.map((item) =>
+  `"${item.name.replaceAll('"', '""')}",${item.sold},${(item.total / 100).toFixed(2)}`)].join("\r\n");
+
+const attachments = [
+  { filename: `best-sellers-${week}.csv`, content_type: "text/csv", content: base64(best) },
+];
+```
+
+Add `attachments` to the body of the mail. All files of one mail may be 10 MB together.
+
+<Warning>Think about who reads the mail before you attach addresses of buyers. A mail gets passed on. A link to your app asks for a sign-in first.</Warning>
+
+## 9. Show it in the app
+
+```jsx Reports.jsx
+import { useEffect, useState } from "react";
+import { pawabase } from "./pawabase";
+
+const naira = new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", maximumFractionDigits: 0 });
+
+export function Reports() {
+  const [reports, setReports] = useState(null);
+
+  useEffect(() => {
+    pawabase.from("reports").order("week", "desc").perPage(12).then(({ data }) => setReports(data));
+  }, []);
+
+  if (!reports) return <p>One moment…</p>;
+  if (reports.length === 0) return <p>The first report comes on Monday.</p>;
+
+  return (
+    <table>
+      <thead>
+        <tr><th>Week of</th><th>Orders</th><th>Buyers</th><th>Sold</th></tr>
+      </thead>
+      <tbody>
+        {reports.map(({ id, week, numbers }) => (
+          <tr key={id}>
+            <td>{week}</td>
+            <td>{numbers.orders}</td>
+            <td>{numbers.buyers}</td>
+            <td>{naira.format(numbers.total / 100)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+```
+
+In a browser `Intl` is there, so use it.
+
+### On a Next.js page
+
+```tsx app/reports/[week]/page.tsx
+import { createClient } from "@pawabase/client";
+import { cookies } from "next/headers";
+import { notFound } from "next/navigation";
+
+export default async function ReportPage({ params }: { params: Promise<{ week: string }> }) {
+  const { week } = await params;
+  const person = createClient({
+    url: process.env.PAWABASE_URL!,
+    project: process.env.PAWABASE_PROJECT!,
+    apiKey: process.env.PAWABASE_KEY!,
+    accessToken: (await cookies()).get("access_token")?.value, // however you keep it
+  });
+
+  const report = await person.from("reports").eq("week", week).first();
+  if (!report) notFound();
+
+  return (
+    <main>
+      <h1>The week of {report.week}</h1>
+      <ul>
+        {report.numbers.best.map((item: { name: string; sold: number }) => (
+          <li key={item.name}>{item.name}: {item.sold} sold</li>
+        ))}
+      </ul>
+    </main>
+  );
+}
+```
+
+### From FastAPI
+
+```python main.py
+from fastapi import FastAPI, Header
+
+app = FastAPI()
+
+@app.get("/reports")
+def reports(authorization: str = Header()):
+    person = pawabase.as_user(authorization.removeprefix("Bearer "))
+    return list(person.from_("reports").order("week", "desc").per_page(12).execute())
+```
+
+## 10. Let people leave the list
+
+<CodeGroup>
+```js JavaScript
+const reader = await pawabase.from("report_readers").eq("email", "ada@example.com").first();
+await pawabase.from("report_readers").update(reader.id, { active: false });
+```
+
+```python Python
+reader = pawabase.from_("report_readers").eq("email", "ada@example.com").first()
+pawabase.from_("report_readers").update(reader["id"], active=False)
+```
+
+```bash HTTP
+curl -X PATCH "$PAWABASE_URL/rest/v1/report_readers/$READER_ID" \
+  -H "apikey: $PAWABASE_KEY" -H "authorization: Bearer $STAFF_TOKEN" \
+  -H "content-type: application/json" -d '{ "active": false }'
+```
+</CodeGroup>
+
+Someone who leaves the company should leave this list on the same day. If everybody with the role `staff` should get the report, you can drop the table and read the addresses from your own table of people.
+
+## See whether it was sent
+
+<CodeGroup>
+```js JavaScript
+const failed = await admin.request("GET", "/functions/v1/manage/runs", {
+  query: { function: "send-report", state: "failed" },
+});
+console.log(failed);
+```
+
+```python Python
+failed = admin.request("GET", "/functions/v1/manage/runs",
+                       params={"function": "send-report", "state": "failed"})
+print(failed)
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/functions/v1/manage/runs?function=send-report&state=failed" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+Each run has its logs, with the address and what the mail service said. When you have fixed the reason, [replay](/monitor/runs) the failed ones.
+
+## Build on it
+
+**Tell someone only when something is odd.** Most weeks need no mail. Compare, and return early:
+
+```ts
+const drop = numbers.total_before ? 1 - numbers.total / numbers.total_before : 0;
+if (drop < 0.3) return { week, numbers, sent: false };
+```
+
+**A report for each seller.** Give the queue one job for each seller, and let that run count for one of them. A single run that loops over a thousand sellers will not finish in 30 seconds.
+
+**Post it to a chat.** Most chat tools have an address that takes a message. Save it as a variable:
+
+```ts
+await fetch(ctx.env.CHAT_WEBHOOK_URL, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ text: `Last week: ${naira(numbers.total)} from ${numbers.orders} orders.` }),
+});
+```
+
+**Fill in past weeks.** Call `make-report` with each Monday. Turn the readers off first, or they get a mail for each.
+
+## Options
+
+What `make-report` takes. All of it can be left out.
+
+| Field | Default | What it is |
+| --- | --- | --- |
+| `week` | the last full week | Any day of the week you want, as `2026-12-21` |
+| `preview` | `false` | Only answer with the numbers. Keep and send nothing |
+
+What the schedule takes:
+
+| Field | Example | What it is |
+| --- | --- | --- |
+| `cron` | `0 8 * * 1` | Minute, hour, day, month, weekday |
+| `timezone` | `Africa/Lagos` | Where that time is |
+| `data` | `{ "preview": true }` | The body of the request. Without it, the body is `null` |
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| Time for one run | 30 seconds. An index on `created_at` keeps the queries quick |
+| Memory for one run | 64 MB, which is why the CSV stops at 5,000 rows |
+| Tries for one mail | 5 in all, with longer waits between them |
+| People on one mail | 100. Here each mail has one |
+| Files on one mail | 10 MB together |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Nothing came on Monday">
+    Look at the runs of `make-report` first. No run means no schedule, or a wrong time zone. A run with "0 readers" in its logs means nobody in `report_readers` is active. If it is fine, look at the runs of `send-report`.
+  </Accordion>
+  <Accordion title="The log says suppressed">
+    No mail provider is set, so the mail was kept and not sent. See [mail](/mail/overview).
+  </Accordion>
+  <Accordion title="Mail said 401 or 403">
+    `SERVER_KEY` is missing or is a publishable key. It has to start with `pb_sk_`.
+  </Accordion>
+  <Accordion title="The numbers differ from the dashboard of the payment service">
+    They often count another way: by the day of the payout, after fees, or in UTC. Here an order counts on the day it was made, in your time zone, with its full amount.
+  </Accordion>
+  <Accordion title="A total comes back as text, or the query fails on numeric">
+    Add `::float8` to the sum, or `::int` to a count.
+  </Accordion>
+  <Accordion title="I corrected the numbers and nobody got a new mail">
+    The key `report:week:reader` was used already, and that is on purpose. To send a correction, add something to the key, such as `:2`.
+  </Accordion>
+  <Accordion title="A run stops after 30 seconds">
+    The table has grown. Add an index on `orders(created_at)` and on `order_items(order_id)`. See [indexes](/database/indexes).
+  </Accordion>
+  <Accordion title="403 not_allowed for someone in the team">
+    They do not have the role `staff`, or they got it after signing in. Signing in again gives them a token with the role.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Schedules" icon="/icons/schedule.svg" href="/schedules/overview">
+    Cron, time zones and pausing.
+  </Card>
+  <Card title="Queues" icon="/icons/queue.svg" href="/queues/overview">
+    Keys, delays and tries.
+  </Card>
+  <Card title="Mail templates" icon="/icons/mail.svg" href="/mail/templates">
+    Keep the look of the mail out of the code.
+  </Card>
+  <Card title="Build: work on uploads" icon="/icons/files.svg" href="/functions/build-images">
+    Another build: act on every file.
+  </Card>
+</CardGroup>

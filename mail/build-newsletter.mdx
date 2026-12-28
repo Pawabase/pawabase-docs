@@ -1,0 +1,256 @@
+---
+title: "Tutorial: a newsletter"
+description: "Sign up, send and leave."
+---
+
+Build a newsletter: a form where people join, a confirmation link, a way to send an issue to everyone, and an unsubscribe link. Everything runs on your project.
+
+## The parts
+
+| Part | What |
+| --- | --- |
+| `subscribers` table | Who, and whether they confirmed |
+| `join` function | Takes an email, sends a link |
+| `confirm` function | Turns them on |
+| `leave` function | Turns them off |
+| `send-issue` and `send-one` | Sending, one to each |
+
+## 1. The table
+
+**Database** → **Create table** `subscribers`.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `email` | Email | Required, unique |
+| `name` | Text (short) | |
+| `confirmed` | Yes / no | Default no |
+| `active` | Yes / no | Default yes |
+| `token` | Text (short) | Unique, random |
+
+Keep every action **Only your server**. Only functions touch it.
+
+## 2. Join
+
+**Functions** → **New function** `join`, **Who can call it**: Your apps. Turn on **Full access to data**, add variables `PAWABASE_URL`, `PAWABASE_SECRET_KEY` and `SITE_URL`.
+
+```js
+import { randomBytes } from "node:crypto";
+
+export default async (req, ctx) => {
+  const { email, name } = await req.json();
+  const address = String(email ?? "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) {
+    return new Response("Enter a real address", { status: 422 });
+  }
+
+  // slow down abuse: five tries an hour for one address
+  if ((await ctx.cache.increment(`join:${address}`, { ttl: 3600 })) > 5) {
+    return new Response("Try again later", { status: 429 });
+  }
+
+  const { data } = await ctx.admin.from("subscribers").eq("email", address).execute();
+  let person = data[0];
+  if (!person) {
+    person = await ctx.admin.from("subscribers").create({
+      email: address,
+      name: String(name ?? "").slice(0, 80),
+      token: randomBytes(24).toString("hex"),
+      confirmed: false,
+      active: true,
+    });
+  }
+
+  if (!person.confirmed || !person.active) {
+    await fetch(ctx.env.PAWABASE_URL + "/mail/v1/send", {
+      method: "POST",
+      headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+      body: JSON.stringify({
+        to: address,
+        subject: "Confirm your subscription",
+        text: `Press this to confirm: ${ctx.env.SITE_URL}/confirm?t=${person.token}`,
+      }),
+    });
+  }
+
+  return { ok: true };
+};
+```
+
+The answer is the same whether or not the address was already there. So nobody can find out who subscribed.
+
+The form on your site:
+
+<CodeGroup>
+```js JavaScript
+await pawabase.functions.call("join", {
+  email: form.email.value,
+  name: form.name.value,
+});
+status.textContent = "Check your inbox.";
+```
+
+```python Python
+pawabase.functions.call("join", {"email": "ada@example.com", "name": "Ada"})
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/join" \
+  -H "apikey: $PAWABASE_KEY" -H "content-type: application/json" \
+  -d '{"email":"ada@example.com","name":"Ada"}'
+```
+</CodeGroup>
+
+## 3. Confirm
+
+**New function** `confirm`, **Who can call it**: Your apps. Your site's `/confirm` page reads `t` from the address and calls it when the person presses a button. Pressing a button, not just opening, stops mail scanners from confirming.
+
+```js
+export default async (req, ctx) => {
+  const { token } = await req.json();
+  if (!token || token.length < 30) return new Response("Not found", { status: 404 });
+
+  const { data } = await ctx.admin.from("subscribers").eq("token", token).execute();
+  if (!data[0]) return new Response("Not found", { status: 404 });
+
+  await ctx.admin.from("subscribers").update(data[0].id, { confirmed: true, active: true });
+  return { ok: true };
+};
+```
+
+## 4. Leave
+
+**New function** `leave`, same shape, setting `active: false`. Put a link to your `/leave?t=…` page in every issue.
+
+```js
+export default async (req, ctx) => {
+  const { token } = await req.json();
+  const { data } = await ctx.admin.from("subscribers").eq("token", token ?? "").execute();
+  if (data[0]) await ctx.admin.from("subscribers").update(data[0].id, { active: false });
+  return { ok: true };
+};
+```
+
+## 5. Write an issue
+
+**Mail** → **New template**, name `issue-2027-01`. Use `{{ name }}` and `{{ leave }}`.
+
+```html
+<p>Hello {{ name or "there" }},</p>
+<p>This month: …</p>
+<p style="font-size:12px;color:#777">
+  You get this because you joined our list.
+  <a href="{{ leave }}">Leave the list</a>
+</p>
+```
+
+**Send a test to yourself**, check the leave link, then publish.
+
+## 6. Send it
+
+`send-issue`, a function only you can start:
+
+```js
+export default async (req, ctx) => {
+  const { issue } = await req.json();
+  let page = 1;
+  let n = 0;
+
+  for (;;) {
+    const { data } = await ctx.admin
+      .from("subscribers")
+      .eq("confirmed", true)
+      .eq("active", true)
+      .page(page++)
+      .perPage(200)
+      .execute();
+    if (!data.length) break;
+
+    for (const person of data) {
+      await ctx.queue("send-one", { issue, id: person.id }, {
+        delay: Math.floor(n / 5),
+        key: `${issue}:${person.id}`,
+      });
+      n += 1;
+    }
+  }
+  return { queued: n };
+};
+```
+
+`send-one`:
+
+```js
+export default async (req, ctx) => {
+  const { issue, id } = await req.json();
+  const person = await ctx.admin.from("subscribers").maybeGet(id);
+  if (!person || !person.active) return { skipped: true };
+
+  const answer = await fetch(ctx.env.PAWABASE_URL + "/mail/v1/send", {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: person.email,
+      template: issue,
+      data: { name: person.name, leave: `${ctx.env.SITE_URL}/leave?t=${person.token}` },
+    }),
+  });
+  if (!answer.ok) throw new Error(`mail ${answer.status}`);
+};
+```
+
+Start it from your own computer with the secret key:
+
+```bash
+curl -X POST "$PAWABASE_URL/functions/v1/send-issue" \
+  -H "apikey: $PAWABASE_SECRET_KEY" -H "content-type: application/json" \
+  -d '{"issue":"issue-2027-01"}'
+```
+
+Give `send-issue` no access for apps: set **Who can call it** to **Signed-in users** with role `editor` in **Settings**, or set access to `["nobody"]` from your server and use the secret key.
+
+## 7. Keep it clean
+
+Every week, turn off addresses that bounced. See [many people](/mail/many-people).
+
+## Test it
+
+| Try | Expect |
+| --- | --- |
+| Join with your address | One confirmation mail |
+| Join again | Same answer, mail only if not confirmed |
+| Confirm | `confirmed` is yes |
+| Send an issue | One mail |
+| Send again | Nothing, the key holds |
+| Press leave | `active` is no |
+| Send another issue | Not sent |
+
+## Limits
+
+| Thing | Limit |
+| --- | --- |
+| Jobs waiting | 10,000 |
+| Function time | 30 seconds |
+| People per message | 100 |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="No confirmation mail">
+    **Why:** no mail service, or the variables are missing. **What to do:** check **Mail** → **Overview** and the function's variables.
+  </Accordion>
+  <Accordion title="send-issue times out">
+    **Why:** a very long list. **What to do:** queue a job per page and let each page queue its people.
+  </Accordion>
+  <Accordion title="Leave link is broken">
+    **Why:** `SITE_URL` has a trailing slash or is wrong. **What to do:** fix the variable.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Many people" icon="/icons/teams.svg" href="/mail/many-people">Pace and lists.</Card>
+  <Card title="Stay out of spam" icon="/icons/check.svg" href="/mail/spam">Records.</Card>
+  <Card title="Queues" icon="/icons/queue.svg" href="/queues/overview">Background work.</Card>
+  <Card title="Caching" icon="/icons/functions.svg" href="/functions/cache">Count and limit.</Card>
+</CardGroup>

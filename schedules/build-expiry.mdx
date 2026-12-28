@@ -1,0 +1,244 @@
+---
+title: "Tutorial: end trials and offers"
+description: "Change rows when their time comes."
+---
+
+A trial lasts 14 days. A discount ends on Friday at midnight. A hold on a seat lapses after 15 minutes. These are all the same problem: a row has a moment in it, and when that moment passes, something has to happen.
+
+You will build the three of them with one pattern, and learn when not to use a schedule at all.
+
+## First: maybe you need no schedule
+
+Often the answer is a question asked at read time. A trial is over when `trial_ends_at < now()`. If every check asks that, nothing has to change.
+
+```sql
+select *, trial_ends_at > now() as trial_active from accounts;
+```
+
+A rule can ask it too: a table can show rows only while `ends_at` is in the future (see [rules on time](/rules/time)). That is never late.
+
+Use a schedule when something must **happen**: a mail, a change of plan, a seat given back, a row in a history.
+
+## 1. The table
+
+**Database** → **Create table** `accounts`: `email` (**Email**, required, unique), `plan` (**Choice**: `trial`, `paid`, `free`, default `trial`), `trial_ends_at` (**Date & time**), `warned_at` (**Date & time**), `ended_at` (**Date & time**). Access: **Private: secret keys and Studio only**.
+
+Add an index on `trial_ends_at` with **Only index rows where…** `plan` equals `trial`.
+
+Test rows:
+
+```sql
+insert into accounts (id, email, plan, trial_ends_at) values
+  (gen_random_uuid()::text, 'soon@example.com', 'trial', now() + interval '2 days'),
+  (gen_random_uuid()::text, 'over@example.com', 'trial', now() - interval '1 hour'),
+  (gen_random_uuid()::text, 'fine@example.com', 'trial', now() + interval '10 days');
+```
+
+## 2. The function
+
+**New function** `end-trials`.
+
+```ts end-trials.ts
+export default async (req, ctx) => {
+  const warn = await ctx.sql`
+    update accounts set warned_at = now()
+    where id in (
+      select id from accounts
+      where plan = 'trial' and warned_at is null
+        and trial_ends_at between now() and now() + interval '3 days'
+      limit 200 for update skip locked)
+    returning id::text, email, trial_ends_at`;
+
+  const ended = await ctx.sql`
+    update accounts set plan = 'free', ended_at = now()
+    where id in (
+      select id from accounts
+      where plan = 'trial' and trial_ends_at <= now()
+      limit 200 for update skip locked)
+    returning id::text, email`;
+
+  for (const a of warn) {
+    await ctx.queue("trial-mail", { email: a.email, kind: "ending" }, { key: `ending:${a.id}` });
+  }
+  for (const a of ended) {
+    await ctx.queue("trial-mail", { email: a.email, kind: "ended" }, { key: `ended:${a.id}` });
+  }
+  return { warned: warn.length, ended: ended.length };
+};
+```
+
+The change and the choice are one statement, so a row can end only once. A person who pays while the job runs is safe: the condition says `plan = 'trial'`.
+
+## 3. The mail
+
+**New function** `trial-mail`, with the two variables from [a morning summary](/schedules/build-digest#2-a-key-for-mail).
+
+```ts trial-mail.ts
+const TEXT = {
+  ending: "Your trial ends in three days. Choose a plan to keep your work.",
+  ended: "Your trial has ended. Your work is safe on the free plan.",
+};
+
+export default async (req, ctx) => {
+  const { email, kind } = (await req.json()) ?? {};
+  if (!TEXT[kind]) throw new Error("unknown kind");
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({ to: email, subject: "Your trial", text: TEXT[kind] }),
+  });
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+  return { sent: email };
+};
+```
+
+Turn on **SQL** for `end-trials`, **Deploy** both, press **Run** on `end-trials`. It answers `{ "warned": 1, "ended": 1 }`. Look at the rows: `over@example.com` is now `free`. Run again: zeros.
+
+## 4. The schedule
+
+**Triggers** → **New trigger** → **Every hour**, or **Every few minutes** with `10` for a quicker end. A trial ending an hour late hurts nobody. A seat hold of 15 minutes needs a minute.
+
+## 5. Offers
+
+An offer starts and ends. Make `offers` with `code`, `percent`, `starts_at`, `ends_at`, `active` (**Yes / no**).
+
+```ts
+const changed = await ctx.sql`
+  update offers set active = (now() >= starts_at and now() < ends_at)
+  where active is distinct from (now() >= starts_at and now() < ends_at)
+  returning code, active`;
+```
+
+One statement turns offers on and off, and only touches those that must change. Schedule `* * * * *` if the start must be on the minute, and check the dates at the till as well. The stored `active` is for lists; the till trusts the times:
+
+```sql
+select percent from offers
+where code = $1 and now() >= starts_at and now() < ends_at;
+```
+
+## 6. Holds that lapse
+
+A person picks seat 14B. It is theirs for 15 minutes while they pay.
+
+```ts
+// add to the run
+const freed = await ctx.sql`
+  update seats set held_by = null, held_until = null
+  where held_until < now() and sold = false
+  returning id::text`;
+```
+
+A hold is not decided by the job but by the time: when someone else takes the seat, the query accepts a lapsed hold at once.
+
+```sql
+update seats set held_by = $1, held_until = now() + interval '15 minutes'
+where id = $2 and not sold and (held_until is null or held_until < now())
+returning id;
+```
+
+If it returns no row, the seat is not free. The job is only tidying.
+
+## 7. From your app
+
+When a trial starts, set the end once:
+
+<CodeGroup>
+```js JavaScript
+await admin.from("accounts").create({
+  email,
+  plan: "trial",
+  trial_ends_at: new Date(Date.now() + 14 * 86_400_000).toISOString(),
+});
+```
+
+```python Python
+from datetime import datetime, timedelta, timezone
+
+admin.from_("accounts").create({
+    "email": email,
+    "plan": "trial",
+    "trial_ends_at": (datetime.now(timezone.utc) + timedelta(days=14)).isoformat(),
+})
+```
+</CodeGroup>
+
+To extend a trial, move `trial_ends_at` and empty `warned_at`.
+
+To count how long is left in the app:
+
+```js
+const days = Math.ceil((new Date(account.trial_ends_at) - Date.now()) / 86_400_000);
+```
+
+## When a trial is in calendar days
+
+"Ends at the end of the fourteenth day" is a date, not a moment. Say in which zone:
+
+```sql
+update accounts
+set trial_ends_at = (date_trunc('day', now() at time zone 'Africa/Lagos')
+                     + interval '15 days') at time zone 'Africa/Lagos'
+where id = $1;
+```
+
+## Keep history
+
+Ask later why someone lost access. A `plan_changes` table with `account_id`, `from_plan`, `to_plan` and `why`, written in the same statement, answers it:
+
+```sql
+with ended as (
+  update accounts set plan = 'free'
+  where plan = 'trial' and trial_ends_at <= now()
+  returning id
+)
+insert into plan_changes (id, account_id, from_plan, to_plan, why)
+select gen_random_uuid()::text, id, 'trial', 'free', 'trial over' from ended
+returning account_id::text;
+```
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Lateness | Up to the gap between runs |
+| Rows per run here | 200 per step |
+| Retries of a mail | 4 |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="A paid account was moved to free">
+    **Why:** `plan` was not checked, or payment did not set `plan = 'paid'` before the end.
+
+    **What to do:** set the plan in the payment webhook, and keep the `plan = 'trial'` condition.
+  </Accordion>
+  <Accordion title="A trial did not end">
+    **Why:** the schedule is off, or `trial_ends_at` is empty.
+
+    **What to do:** check **Schedules** and the row.
+  </Accordion>
+  <Accordion title="Warnings were sent twice">
+    **Why:** `warned_at` was cleared.
+
+    **What to do:** check what writes the row.
+  </Accordion>
+  <Accordion title="Times are off by one day">
+    **Why:** the date was read in UTC.
+
+    **What to do:** name the zone as above.
+  </Accordion>
+  <Accordion title="All rows changed at once">
+    **Why:** a wrong `where`.
+
+    **What to do:** switch the schedule off; restore; always try on a test project first.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Rules on time" icon="/icons/rules.svg" href="/rules/time">Hide what has ended.</Card>
+  <Card title="Payments" icon="/icons/webhooks.svg" href="/webhooks/stripe">Set the plan when they pay.</Card>
+  <Card title="Transactions" icon="/icons/database.svg" href="/database/transactions">All or nothing.</Card>
+  <Card title="Check your website" icon="/icons/monitor.svg" href="/schedules/build-monitor">The last tutorial.</Card>
+</CardGroup>

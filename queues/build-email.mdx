@@ -1,0 +1,266 @@
+---
+title: "Tutorial: send a thousand emails"
+description: "Slowly, once each, with a report."
+---
+
+A club wants to write to a thousand members. Sending them all from one request would time out, sending them all at once could get the address blocked, and a second click could mail everyone twice.
+
+You will build a sender that goes slowly, sends each person exactly once, carries on after a failure, and shows how far it has got.
+
+You need a mail provider for the project ([sending mail](/mail/overview)). Without one, messages are recorded as suppressed, which is enough to build and test.
+
+## The design
+
+```text
+press Send ─▶ start-campaign ─▶ one row per member in `sends`
+                                       │
+                every minute ─▶ drip ──┘ takes 100 not sent
+                                       └▶ send-one for each
+```
+
+The list of who gets mail is made **once**, up front, in `sends`. Each send marks its own row. So nothing is sent twice, and you can always see what is left.
+
+## 1. The tables
+
+<Steps>
+  <Step title="members">
+    **Database** → **Create table** `members`: `email` (**Email**, required, unique), `name` (**Text (short)**), `subscribed` (**Yes / no**, default true).
+  </Step>
+  <Step title="campaigns">
+    `campaigns`: `subject` (**Text (short)**, required), `body` (**Text (long)**, required), `status` (**Choice**: `draft`, `sending`, `sent`, `stopped`, default `draft`), `finished_at` (**Date & time**).
+  </Step>
+  <Step title="sends">
+    `sends`: `campaign_id` (**Relation** to `campaigns`), `member_id` (**Relation** to `members`), `state` (**Choice**: `waiting`, `taken`, `sent`, `failed`, default `waiting`), `error` (**Text (short)**), `taken_at` (**Date & time**).
+  </Step>
+  <Step title="Unique pair">
+    `sends` → **Indexes** → **Add an index** on `campaign_id` and `member_id`, **Unique**. **Save to the definition**, then **Apply**.
+  </Step>
+  <Step title="Test members">
+    In **SQL editor** with **Allow writes**:
+  </Step>
+</Steps>
+
+```sql
+insert into members (id, email, name, subscribed)
+select gen_random_uuid()::text, 'person' || i || '@example.com', 'Person ' || i, i % 10 <> 0
+from generate_series(1, 1000) i;
+```
+
+One in ten is unsubscribed, so they must never get mail. `example.com` addresses go nowhere, which is what you want in a test.
+
+All tables: **Private: secret keys and Studio only**.
+
+## 2. Start a campaign
+
+**Functions** → **New function** `start-campaign`, with **SQL** on. It makes the list.
+
+```ts start-campaign.ts
+export default async (req, ctx) => {
+  const { campaign_id } = await req.json();
+
+  const [c] = await ctx.sql`
+    update campaigns set status = 'sending'
+    where id = ${campaign_id} and status = 'draft'
+    returning id::text`;
+  if (!c) return Response.json({ error: "already started" }, { status: 409 });
+
+  const rows = await ctx.sql`
+    insert into sends (id, campaign_id, member_id, state)
+    select gen_random_uuid()::text, ${campaign_id}, m.id, 'waiting'
+    from members m
+    where m.subscribed
+    on conflict (campaign_id, member_id) do nothing
+    returning id::text`;
+
+  return { to_send: rows.length };
+};
+```
+
+Pressing Send twice answers 409 the second time. The unique index stops doubles even if that guard fails.
+
+## 3. Send one
+
+`send-one`, **SQL** on, variables `PAWABASE_URL` and `PAWABASE_SECRET_KEY` (see [a morning summary](/schedules/build-digest#2-a-key-for-mail)).
+
+```ts send-one.ts
+export default async (req, ctx) => {
+  const { send_id } = await req.json();
+
+  const [s] = await ctx.sql`
+    select s.id::text as id, s.state, m.email, m.name, m.subscribed,
+           c.subject, c.body, c.status as campaign, c.id::text as campaign_id
+    from sends s
+    join members m on m.id = s.member_id
+    join campaigns c on c.id = s.campaign_id
+    where s.id = ${send_id}`;
+
+  if (!s || s.state === "sent") return { skipped: true };
+  if (s.campaign === "stopped" || !s.subscribed) {
+    await ctx.sql`update sends set state = 'failed', error = 'not wanted' where id = ${send_id}`;
+    return { skipped: true };
+  }
+
+  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: s.email,
+      subject: s.subject,
+      text: s.body.replaceAll("{{ name }}", s.name ?? "there"),
+    }),
+  });
+
+  if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+    await ctx.sql`update sends set state = 'failed', error = ${String(res.status)} where id = ${send_id}`;
+    return Response.json({ error: "rejected" }, { status: 422 });
+  }
+  if (!res.ok) throw new Error(`mail ${res.status}`);
+
+  await ctx.sql`update sends set state = 'sent', error = null where id = ${send_id}`;
+  return { sent: s.email };
+};
+```
+
+A bad address is recorded and not retried. A busy service is retried by the queue.
+
+## 4. The drip
+
+`drip`, **SQL** on. It takes a hundred and queues them.
+
+```ts drip.ts
+export default async (req, ctx) => {
+  const { at_once = 100 } = (await req.json()) ?? {};
+
+  // give back anything taken long ago that never finished
+  await ctx.sql`
+    update sends set state = 'waiting'
+    where state = 'taken' and taken_at < now() - interval '30 minutes'`;
+
+  const rows = await ctx.sql`
+    update sends set state = 'taken', taken_at = now()
+    where id in (
+      select s.id from sends s
+      join campaigns c on c.id = s.campaign_id
+      where s.state = 'waiting' and c.status = 'sending'
+      limit ${at_once}
+      for update of s skip locked)
+    returning id::text`;
+
+  for (const r of rows) {
+    await ctx.queue("send-one", { send_id: r.id }, { key: `send:${r.id}` });
+  }
+
+  await ctx.sql`
+    update campaigns c set status = 'sent', finished_at = now()
+    where c.status = 'sending'
+      and not exists (select 1 from sends s
+                      where s.campaign_id = c.id and s.state in ('waiting', 'taken'))`;
+
+  return { queued: rows.length };
+};
+```
+
+Add **Triggers** → **New trigger** → **By the clock** → **Every few minutes**, `1`. A hundred a minute is 6,000 an hour. Change `at_once` in **What it is given** to go faster or slower.
+
+The key has the send id, so a given row is queued once. If it had to be given back after 30 minutes, the key still holds, so requeue it by hand (Replay) or add a counter to the key.
+
+## 5. Try it
+
+<Steps>
+  <Step title="Make a campaign">
+    `campaigns` → **Add row**, subject `Hello`, body `Hi {{ name }}, our news.`
+  </Step>
+  <Step title="Start it">
+    **Run** `start-campaign` with `{ "campaign_id": "…" }`. It says `to_send: 900`.
+  </Step>
+  <Step title="Watch">
+    Run `drip` once with `{ "at_once": 5 }`. Five `send-one` runs appear.
+  </Step>
+  <Step title="Turn on the schedule">
+    The rest follows, a hundred a minute.
+  </Step>
+</Steps>
+
+## 6. A report
+
+```sql
+select state, count(*) from sends where campaign_id = 'THE_ID' group by state;
+```
+
+In your admin app:
+
+<CodeGroup>
+```js JavaScript
+async function progress(campaign_id) {
+  const states = ["waiting", "taken", "sent", "failed"];
+  const counts = await Promise.all(states.map((state) =>
+    admin.from("sends").eq("campaign_id", campaign_id).eq("state", state).count()));
+  return Object.fromEntries(states.map((s, i) => [s, counts[i]]));
+}
+```
+
+```python Python
+def progress(campaign_id):
+    return {
+        state: admin.from_("sends").eq("campaign_id", campaign_id).eq("state", state).count()
+        for state in ["waiting", "taken", "sent", "failed"]
+    }
+```
+</CodeGroup>
+
+## 7. Stop it
+
+Press a row in `campaigns` and set `status` to `stopped`. `drip` takes nothing new, and queued `send-one` jobs see it and skip. Those already sent stay sent.
+
+## Be a good sender
+
+| Do | Why |
+| --- | --- |
+| Offer unsubscribe | Law and courtesy |
+| Start slowly on a new domain | Trust is earned |
+| Set up SPF and DKIM with your provider | Fewer go to spam |
+| Stop when many fail | Something is wrong |
+
+An unsubscribe link: a token per member, a page on your server that sets `subscribed` to false. See [avoiding spam](/mail/spam).
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| At once | 100 a minute here |
+| Waiting | Far under 10,000 |
+| Mail | Your plan and provider |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Nobody gets mail">
+    **Why:** no provider, or the campaign is not `sending`.
+
+    **What to do:** check **Mail** and the status.
+  </Accordion>
+  <Accordion title="Rows stuck in taken">
+    **Why:** the job failed.
+
+    **What to do:** see **Runs**; replay, or set the row to `waiting` and delete its job from your count.
+  </Accordion>
+  <Accordion title="429 from mail">
+    **Why:** too fast for the provider.
+
+    **What to do:** lower `at_once`.
+  </Accordion>
+  <Accordion title="Someone got it twice">
+    **Why:** the unique index is missing.
+
+    **What to do:** add it.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Send to many people" icon="/icons/mail.svg" href="/mail/many-people">More on bulk mail.</Card>
+  <Card title="Add many jobs" icon="/icons/queue.svg" href="/queues/many">Batching.</Card>
+  <Card title="Run once" icon="/icons/check.svg" href="/queues/run-once">No doubles.</Card>
+  <Card title="Import a file" icon="/icons/import.svg" href="/queues/build-import">The next build.</Card>
+</CardGroup>

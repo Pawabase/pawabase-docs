@@ -1,0 +1,619 @@
+---
+title: "Payments with Stripe"
+description: "A checkout and signed events."
+---
+
+This guide adds Stripe Checkout to a small shop. The same steps fit anything people pay for. Paystack is in [Payments with Paystack](/guides/paystack). The shop itself is in [A shop](/guides/shop).
+
+The page someone lands on after paying proves nothing: anyone can open it. What counts is the message Stripe sends to your project, signed so that nobody else can write it.
+
+At the end you have:
+
+- an order whose amount comes from your table
+- a Checkout Session started by a function
+- a webhook that Pawabase checks before your code runs
+- an order marked paid only once, even if Stripe sends the same event twice
+- a receipt that goes out after the payment is recorded
+
+You need a running project, a Stripe account in test mode, and the shop tables from [A shop](/guides/shop), or the same `orders` table with a `total`.
+
+## How it goes
+
+<Steps>
+  <Step title="Your app asks to pay">
+    It calls `start_checkout` with the id of the order.
+  </Step>
+  <Step title="Your project asks Stripe">
+    The function sends the amount from your own table and gets back an address.
+  </Step>
+  <Step title="The person pays">
+    On Stripe's page. Card numbers never touch your app.
+  </Step>
+  <Step title="Stripe tells your project">
+    Pawabase checks the signature, then runs `stripe_arrived`, which marks the order as paid.
+  </Step>
+</Steps>
+
+## First working example
+
+After the tables, the key and the webhook are in place, a signed-in buyer starts a checkout.
+
+<CodeGroup>
+```js JavaScript
+const { url } = await pawabase.functions.call("start_checkout", {
+  order_id: order.id,
+});
+location.href = url;
+```
+
+```python Python
+started = pawabase.functions.call("start_checkout", {"order_id": order["id"]})
+print(started["url"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/start_checkout" \
+  -H "apikey: $PAWABASE_KEY" \
+  -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{ "order_id": "83dd18a4-8a85-4487-aa62-beef20489b9a" }'
+```
+</CodeGroup>
+
+```json
+{ "url": "https://checkout.stripe.com/c/pay/cs_test_…" }
+```
+
+Send the person to that address. When they finish, Stripe calls `/webhooks/v1/stripe`. Your function marks the order paid. The thank-you page only waits for `paid_at`.
+
+## In Studio
+
+<Steps>
+  <Step title="Prepare the order table">
+    Open **Database**, then `orders`. Add `payment_reference` and `paid_at`. Put both in **Read only**.
+  </Step>
+  <Step title="Store the Stripe key">
+    Open **Functions**, then **Variables**. Add `STRIPE_SECRET_KEY` with your test secret key. Nobody can read it back.
+  </Step>
+  <Step title="Deploy the functions">
+    Paste `start_checkout` and `stripe_arrived`. Turn **Admin** on for both. `start_checkout` may be called by people who are signed in. Give `stripe_arrived` a role nobody has, such as `webhooks`.
+  </Step>
+  <Step title="Add the incoming webhook">
+    Open **Webhooks**. Add one named `stripe`, kind `stripe`, the signing secret from Stripe, and the function `stripe_arrived`.
+  </Step>
+  <Step title="Watch a test payment">
+    Pay with a Stripe test card. Open **Webhooks**, then received. You should see `checkout.session.completed`. The order should have `paid_at`.
+  </Step>
+</Steps>
+
+## 1. Prepare the table
+
+Add a field for the payment and one for when it was paid. Apps can see both and set neither.
+
+<Steps>
+  <Step title="Add the column">
+    Open **Database**, pick `orders`, go to **Columns** and press **Add column**: `payment_reference` (**Text (long)**, unique). Press **Save columns**.
+  </Step>
+  <Step title="Add the column">
+    Open **Database**, pick `orders`, go to **Columns** and press **Add column**: `paid_at` (**Date & time**). Press **Save columns**.
+  </Step>
+  <Step title="Change its settings">
+    On the **Settings** tab of `orders`, switch **Emit events** on. Press **Save settings**.
+  </Step>
+  <Step title="Mark fields read only">
+    On **Columns**, open `total`, `created_at`, `payment_reference`, `paid_at` and switch on **Read only**. Press **Save columns**.
+  </Step>
+</Steps>
+
+The SDKs have no method of their own for changing a table. Both use the general request call with the secret key.
+
+`total` is a whole number in the smallest unit. ₦450.00 is `45000`. Stripe also wants the smallest unit.
+
+## 2. Keep the key where only functions see it
+
+Use your **test** secret key while you build. You find it in the Stripe dashboard, under Developers, API keys.
+
+<Steps>
+  <Step title="Save the variable">
+    Open **Functions**, then **Variables**. For `STRIPE_SECRET_KEY`, press **New variable**, give the name and your value, and press **Save**.
+  </Step>
+</Steps>
+
+Once it is saved, nobody can read it back, you included. Functions get it as `ctx.env.STRIPE_SECRET_KEY`. The SDKs have no method of their own for values.
+
+Never put a Stripe secret key in your app, in a table or in a repository. The publishable Stripe key is not used in this guide, because Checkout is started on the server.
+
+## 3. Start a checkout
+
+```ts start_checkout.ts
+export default async (req: Request, ctx: any) => {
+  const { order_id } = await req.json();
+
+  const order = await ctx.pawabase.from("orders").maybeGet(order_id);
+  if (!order) {
+    return Response.json({ error: "not_found", message: "There is no such order." }, { status: 404 });
+  }
+  if (order.paid_at) {
+    return Response.json({ error: "already_paid", message: "This order is paid." }, { status: 409 });
+  }
+
+  const body = new URLSearchParams({
+    mode: "payment",
+    success_url: `https://shop.example.com/orders/${order.id}?paid=1`,
+    cancel_url: `https://shop.example.com/orders/${order.id}`,
+    "line_items[0][quantity]": "1",
+    "line_items[0][price_data][currency]": "ngn",
+    "line_items[0][price_data][unit_amount]": String(order.total),
+    "line_items[0][price_data][product_data][name]": `Order ${order.id}`,
+    "metadata[order_id]": order.id,
+    client_reference_id: order.id,
+  });
+  if (ctx.user?.email) body.set("customer_email", ctx.user.email);
+
+  const reply = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ctx.env.STRIPE_SECRET_KEY}`,
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body,
+  });
+
+  const said = await reply.json();
+  if (!reply.ok) {
+    console.error("Stripe said no", said.error?.message);
+    return Response.json(
+      { error: "payment_unavailable", message: "Try again in a moment." },
+      { status: 502 },
+    );
+  }
+
+  await ctx.admin.from("orders").update(order.id, { payment_reference: said.id });
+  return { url: said.url };
+};
+```
+
+The amount comes from the table. Nothing the browser sends decides what someone pays. `ctx.pawabase` asks as the person who called, so someone else's order is not found.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Who may call it | People who are signed in | The order has to be theirs |
+| Admin | On | It writes a field that apps may not set |
+| Timeout | 30 seconds | Stripe usually answers in less |
+
+Deploy and call:
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `start_checkout`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `start_checkout.ts` and press **Deploy**.
+  </Step>
+  <Step title="Give it what it needs">
+    On the **Settings** tab, switch on **Full access to data**.
+  </Step>
+</Steps>
+
+<CodeGroup>
+```js JavaScript
+import { readFile } from "node:fs/promises";
+const { url } = await pawabase.functions.call("start_checkout", { order_id: order.id });
+```
+
+```python Python
+from pathlib import Path
+started = pawabase.functions.call("start_checkout", {"order_id": order["id"]})
+print(started["url"])
+```
+
+```bash HTTP
+curl -X POST "$PAWABASE_URL/functions/v1/start_checkout" \
+  -H "apikey: $PAWABASE_KEY" \
+  -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" \
+  -d '{ "order_id": "83dd18a4-8a85-4487-aa62-beef20489b9a" }'
+```
+</CodeGroup>
+
+The SDKs have no method of their own for deploying a function. Both use the general request call.
+
+What comes back is `{ url }`. A missing order answers `404`. An order that is already paid answers `409`. A Stripe refusal answers `502` `payment_unavailable`. The run log has Stripe's own words.
+
+## 4. Hear from Stripe
+
+```ts stripe_arrived.ts
+export default async (req: Request, ctx: any) => {
+  const event = ctx.event?.data ?? (await req.json());
+  if (event.type !== "checkout.session.completed") {
+    return { skipped: event.type };
+  }
+
+  const session = event.data?.object ?? {};
+  const order_id = session.metadata?.order_id ?? session.client_reference_id;
+  const order = order_id ? await ctx.admin.from("orders").maybeGet(order_id) : null;
+  if (!order) return { skipped: "no such order" };
+  if (order.paid_at) return { skipped: "already paid" };
+
+  if (session.currency !== "ngn" || session.amount_total < order.total) {
+    console.error("Paid the wrong amount", {
+      order: order.id,
+      paid: session.amount_total,
+      total: order.total,
+    });
+    return { skipped: "wrong amount" };
+  }
+
+  await ctx.admin.from("orders").update(order.id, {
+    status: "paid",
+    paid_at: new Date().toISOString(),
+    payment_reference: session.id,
+  });
+  return { paid: order.id };
+};
+```
+
+Turn **Admin** on. Give it access `["webhooks"]`, a role nobody has. Pawabase can run it for a webhook whatever its access is, and nobody else can call it.
+
+The webhook body arrives as sent. `ctx.event.data` is the parsed body. For Stripe, that parsed body is the event object, with `type` and `data.object`.
+
+Three lines do important work:
+
+- `order.paid_at` makes a second message harmless.
+- The amount is compared, so a payment of 1 does not buy a bag.
+- `return` for things you do not know tells Pawabase that all is well. If you threw, the message would be tried again.
+
+Deploy:
+
+<Steps>
+  <Step title="Make the function">
+    Open **Functions**, press **New function**, name it `stripe_arrived`, choose **Signed-in users** under **Who can call it** and press **Create**.
+  </Step>
+  <Step title="Put in the code">
+    On the **Code** tab, put in `stripe_arrived.ts` and press **Deploy**.
+  </Step>
+  <Step title="Limit it by role">
+    On **Settings**, under **Only people with one of these roles**, add `webhooks`.
+  </Step>
+</Steps>
+
+## 5. Connect the webhook
+
+The signing secret is the one Stripe shows for the endpoint, starting with `whsec_`. It is not the API secret key.
+
+<Steps>
+  <Step title="Add the webhook">
+    Open **Webhooks**, **Incoming**, and press **New webhook**. Name it `stripe`. Choose `stripe` under **From**, paste the sender's secret into **Secret**, choose `stripe_arrived` under **Function to run**. Press **Create**.
+  </Step>
+</Steps>
+
+The SDKs have no method of their own for incoming webhooks. Both use the general request call.
+
+Then give Stripe your address, in Developers, Webhooks:
+
+```text
+https://api.example.com/webhooks/v1/stripe
+```
+
+Listen for `checkout.session.completed`. A message with a wrong signature gets `401` and never reaches your function. The same message twice runs your function once.
+
+Pawabase checks the `stripe-signature` header: a time `t` and one or more `v1` values, over the time and the body. Old times are refused.
+
+Stripe has to be able to reach your project. While it only runs on your own computer, use a tunnel, or try with a project on [Pawabase Cloud](/cloud/overview). See [Webhooks on your computer](/webhooks/local).
+
+## 6. Show it without a reload
+
+People come back to your page a moment before or after the message arrives. Let the page wait for it.
+
+<CodeGroup>
+```js JavaScript
+const live = pawabase.realtime.live(
+  "orders",
+  { filter: { id: orderId }, limit: 1 },
+  ({ data }) => {
+    const [order] = data;
+    if (order?.paid_at) showThanks(order);
+    else showWaiting();
+  },
+);
+```
+
+```python Python
+from pawabase import AsyncPawabase
+
+async def wait_paid(order_id):
+    pawabase = AsyncPawabase("https://api.example.com", "pb_pk_…", project="shop")
+    live = pawabase.realtime.live("orders", filter={"id": f"eq.{order_id}"}, limit=1)
+    first = await live.start()
+    if first["data"] and first["data"][0].get("paid_at"):
+        show_thanks(first["data"][0])
+```
+
+```bash HTTP
+curl -g "$PAWABASE_URL/rest/v1/orders/83dd18a4-8a85-4487-aa62-beef20489b9a" \
+  -H "apikey: $PAWABASE_KEY" \
+  -H "authorization: Bearer $TOKEN"
+```
+</CodeGroup>
+
+Turn `events` on for `orders`. Python live queries need `AsyncPawabase`. HTTP can poll the order until `paid_at` is set.
+
+## 7. Send a receipt
+
+Make a function that waits for the change, not a longer `stripe_arrived`. If the mail fails, the payment is still recorded.
+
+Mail from a function uses `fetch` to `/mail/v1/send` with a secret key kept as a value. `ctx.admin` cannot send mail.
+
+First write a [template](/mail/templates) called `receipt`. Then make a secret key called "Mail from functions" under API keys, and save it as the variable `MAIL_KEY`.
+
+```ts send_receipt.ts
+export default async (req: Request, ctx: any) => {
+  const { record, previous } = ctx.event.data;
+  if (!record.paid_at || previous?.paid_at) return { skipped: true };
+
+  const person = await ctx.admin.request("GET", `/auth/v1/manage/users/${record.owner_id}`);
+
+  const reply = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+    method: "POST",
+    headers: { apikey: ctx.env.MAIL_KEY, "content-type": "application/json" },
+    body: JSON.stringify({
+      to: person.email,
+      template: "receipt",
+      data: { name: person.name ?? "there", order: record.id, total: record.total / 100 },
+    }),
+  });
+  if (!reply.ok) throw new Error(`Mail answered ${reply.status}`);
+  return { sent: true };
+};
+```
+
+Add a trigger for the event `orders.updated`, and turn **Admin** on. `previous` is the row before the change, so the receipt goes out only when `paid_at` was empty and now is not.
+
+## 8. Try it
+
+Pay with one of Stripe's test cards, such as `4242 4242 4242 4242`. Then look at each step:
+
+| Look at | You should see |
+| --- | --- |
+| **Webhooks**, received | One message, `checkout.session.completed` |
+| **Functions**, runs | `stripe_arrived`, done, with `paid` in its answer |
+| The order | `status` is `paid`, `paid_at` is filled in |
+| **Mail**, sent | The receipt |
+
+Run the received message again from Studio. The order stays as it is and no second receipt goes out.
+
+## 9. Read what arrived
+
+<CodeGroup>
+```js JavaScript
+const page = await admin.request("GET", "/webhooks/v1/manage/received", {
+  query: { source: "stripe" },
+});
+console.log(page.data);
+```
+
+```python Python
+page = admin.request("GET", "/webhooks/v1/manage/received", params={"source": "stripe"})
+print(page["data"])
+```
+
+```bash HTTP
+curl "$PAWABASE_URL/webhooks/v1/manage/received?source=stripe" \
+  -H "apikey: $PAWABASE_SECRET_KEY"
+```
+</CodeGroup>
+
+One received message on its own has the headers and the body. See [What arrived](/webhooks/received).
+
+## Options
+
+### Incoming webhook
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `name` | `stripe` | The last part of `/webhooks/v1/stripe` |
+| `kind` | `stripe` | Check `stripe-signature` |
+| `secret` | `whsec_…` | The endpoint signing secret |
+| `function` | `stripe_arrived` | The function to run |
+
+Other kinds 2.1.1 accepts: `none`, `standard`, `github`, `paystack`, `shopify`, `slack`, `hmac`, `token`.
+
+### Checkout Session fields this guide sends
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `payment` for a one-time charge |
+| `success_url` | Where Stripe sends the person after paying |
+| `cancel_url` | Where Stripe sends them if they leave |
+| `line_items` | What they pay for, with `unit_amount` from your table |
+| `metadata.order_id` | So the webhook can find the order |
+| `client_reference_id` | The same id, as a second place to read it |
+| `customer_email` | Prefills the email when the person has one |
+
+### Order fields used here
+
+| Field | Who sets it |
+| --- | --- |
+| `total` | The checkout function of the shop |
+| `payment_reference` | `start_checkout`, then `stripe_arrived` |
+| `paid_at` | `stripe_arrived` |
+| `status` | `stripe_arrived` sets `paid` |
+
+## In React
+
+```jsx src/Pay.jsx
+import { pawabase } from "./pawabase";
+
+export function Pay({ order }) {
+  async function pay() {
+    const { url } = await pawabase.functions.call("start_checkout", { order_id: order.id });
+    location.href = url;
+  }
+  if (order.paid_at) return <p>Paid</p>;
+  return <button onClick={pay}>Pay</button>;
+}
+```
+
+## In Next.js
+
+```js app/api/checkout/route.js
+import { createClient } from "@pawabase/client";
+
+export async function POST(request) {
+  const { order_id } = await request.json();
+  const pawabase = createClient({
+    url: process.env.PAWABASE_URL,
+    project: "shop",
+    apiKey: process.env.PAWABASE_KEY,
+    accessToken: async () => readTokenFromCookie(),
+  });
+  const started = await pawabase.functions.call("start_checkout", { order_id });
+  return Response.json(started);
+}
+```
+
+Do not mark the order paid in the success route. Wait for the webhook.
+
+## In Node
+
+A small script can start a checkout for a known order, with a person's token.
+
+```js start.mjs
+import { createClient } from "@pawabase/client";
+
+const pawabase = createClient({
+  url: process.env.PAWABASE_URL,
+  project: "shop",
+  apiKey: process.env.PAWABASE_KEY,
+});
+await pawabase.auth.signInWithPassword({
+  email: "ada@example.com",
+  password: "a long password",
+});
+const started = await pawabase.functions.call("start_checkout", {
+  order_id: process.argv[2],
+});
+console.log(started.url);
+```
+
+## In FastAPI
+
+```python app.py
+import os
+from fastapi import FastAPI, Header
+from pawabase import Pawabase
+
+app = FastAPI()
+
+def as_person(token: str) -> Pawabase:
+    client = Pawabase(os.environ["PAWABASE_URL"], os.environ["PAWABASE_KEY"], project="shop")
+    return client.as_user(token)
+
+@app.post("/orders/{order_id}/pay")
+def pay(order_id: str, authorization: str = Header()):
+    token = authorization.removeprefix("Bearer ")
+    pawabase = as_person(token)
+    return pawabase.functions.call("start_checkout", {"order_id": order_id})
+```
+
+## A full example
+
+The thank-you page, in one piece:
+
+```jsx src/OrderPaid.jsx
+import { useEffect, useState } from "react";
+import { pawabase } from "./pawabase";
+
+export function OrderPaid({ orderId }) {
+  const [order, setOrder] = useState(null);
+
+  useEffect(() => {
+    const live = pawabase.realtime.live(
+      "orders",
+      { filter: { id: orderId }, limit: 1 },
+      ({ data }) => setOrder(data[0] ?? null),
+    );
+    return () => live.stop();
+  }, [orderId]);
+
+  async function pay() {
+    const { url } = await pawabase.functions.call("start_checkout", { order_id: orderId });
+    location.href = url;
+  }
+
+  if (!order) return <p>Loading</p>;
+  if (order.paid_at) {
+    return (
+      <section>
+        <h1>Thank you</h1>
+        <p>Order {order.id} is paid.</p>
+      </section>
+    );
+  }
+  return (
+    <section>
+      <h1>Pay for this order</h1>
+      <p>Total {order.total}</p>
+      <button onClick={pay}>Pay with Stripe</button>
+    </section>
+  );
+}
+```
+
+## Before real money
+
+- Replace `STRIPE_SECRET_KEY` with your live secret key, in Studio, yourself.
+- Replace the webhook secret with the live endpoint secret.
+- Give Stripe the live address, in the live part of its settings.
+- Make one small real payment and refund it.
+- Decide who hears about `Paid the wrong amount`. Look for it in the logs of the runs.
+- Keep a [test project](/guides/test-and-live) with the test keys, and a live project with the live keys. They are two Pawabase projects.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Incoming webhook body | 1 MB |
+| Same message | Runs once |
+| Received messages kept | 30 days, or 5000 |
+| Function time | 30 seconds by default |
+| Function answer | 8 MB |
+| Mail | 100 people, 10 MB |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="Received says refused: its signature does not fit the secret">
+    The webhook has another secret than Stripe signs with. Test endpoints and live endpoints have different `whsec_` values. The API secret key is not the signing secret.
+  </Accordion>
+  <Accordion title="Nothing is received at all">
+    Stripe cannot reach the address, or the endpoint was added in the other mode, test or live. Look in Stripe's dashboard for the answer it got.
+  </Accordion>
+  <Accordion title="The message is there and the run failed">
+    Open the run. It has the error and what `console.error` wrote. Fix the function, then replay the message.
+  </Accordion>
+  <Accordion title="start_checkout answers payment_unavailable">
+    The run's log has Stripe's own words. The usual ones are a wrong key, a currency Stripe does not take for the account, and an amount below the smallest it takes.
+  </Accordion>
+  <Accordion title="The person paid and the order is still new">
+    The webhook did not run, or `metadata.order_id` was missing. Open received messages. Confirm `start_checkout` writes `metadata[order_id]`.
+  </Accordion>
+  <Accordion title="The thank-you page says paid before the webhook">
+    The page trusted `?paid=1`. Wait for `paid_at` on the order.
+  </Accordion>
+  <Accordion title="A second receipt went out">
+    `send_receipt` did not check `previous.paid_at`. Return early when the old row already had `paid_at`.
+  </Accordion>
+  <Accordion title="Mail never arrives">
+    The function used `ctx.admin` to send mail. Use `fetch` to `/mail/v1/send` with `MAIL_KEY`. Without a mail provider, mail is suppressed.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Stripe webhooks" icon="/icons/webhooks.svg" href="/webhooks/stripe">Payments and subscriptions.</Card>
+  <Card title="A payment webhook" icon="/icons/functions.svg" href="/functions/build-payments">Hear from Paystack or Stripe and act once.</Card>
+  <Card title="Payments with Paystack" icon="/icons/guides.svg" href="/guides/paystack">The same shop, another service.</Card>
+  <Card title="A test and a live project" icon="/icons/check.svg" href="/guides/test-and-live">Try changes before people see them.</Card>
+</CardGroup>

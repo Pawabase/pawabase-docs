@@ -1,0 +1,275 @@
+---
+title: "Add many jobs"
+description: "One job for each row."
+---
+
+Send a mail to every member. Make a thumbnail for every photo. Recalculate every account. One function that does all of it would run out of time. One job for each row does not: each has its own time, its own retries, and a failure affects only itself.
+
+The pattern is two functions: a **starter** that adds the jobs, and a **worker** that does one.
+
+```text
+start ─▶ worker (row 1)
+     └─▶ worker (row 2)
+     └─▶ …
+```
+
+## In Studio
+
+<Steps>
+  <Step title="Make the worker">
+    **Functions** → **New function** `send-one`, **Your apps**. Deploy it.
+  </Step>
+  <Step title="Make the starter">
+    `start-newsletter`, with **SQL** turned on.
+  </Step>
+  <Step title="Run the starter">
+    **Run** it once with a test list.
+  </Step>
+  <Step title="Watch">
+    **Functions** → **Runs** fills with worker runs.
+  </Step>
+</Steps>
+
+## The simple version
+
+```ts start-newsletter.ts
+export default async (req, ctx) => {
+  const { issue } = await req.json();
+  const members = await ctx.sql`select id::text as id from members where subscribed limit 500`;
+
+  for (const m of members) {
+    await ctx.queue("send-one", { issue, member_id: m.id }, { key: `news:${issue}:${m.id}` });
+  }
+  return { queued: members.length };
+};
+```
+
+```ts send-one.ts
+export default async (req, ctx) => {
+  const { issue, member_id } = await req.json();
+  const member = await ctx.admin.from("members").maybeGet(member_id);
+  if (!member?.subscribed) return { skipped: true };
+  await sendIssue(issue, member, ctx);
+};
+```
+
+The key stops a second run of the starter from sending twice.
+
+## More than a few hundred
+
+The starter has 30 seconds. A few hundred queue calls fit; thousands may not. Let it work in pages and queue itself for the next page.
+
+```ts start-newsletter.ts
+const PAGE = 200;
+
+export default async (req, ctx) => {
+  const { issue, after = "" } = await req.json();
+
+  const members = await ctx.sql`
+    select id::text as id from members
+    where subscribed and id::text > ${after}
+    order by id::text
+    limit ${PAGE}`;
+
+  for (const m of members) {
+    await ctx.queue("send-one", { issue, member_id: m.id }, { key: `news:${issue}:${m.id}` });
+  }
+
+  if (members.length === PAGE) {
+    await ctx.queue("start-newsletter", { issue, after: members.at(-1).id },
+      { key: `page:${issue}:${members.at(-1).id}` });
+  }
+  return { queued: members.length, last: members.at(-1)?.id };
+};
+```
+
+`after` is the last id seen, so no member is skipped even if others are added or removed while it runs. The page job has its own key, so a retry of a page does not make two chains.
+
+## Do not overfill the queue
+
+At most 10,000 jobs may wait at once. Past that, adding is refused. For 100,000 members, do not queue them all at once. Two ways:
+
+**Queue a batch, not a person.** One job sends 50:
+
+```ts
+for (let i = 0; i < ids.length; i += 50) {
+  await ctx.queue("send-batch", { issue, ids: ids.slice(i, i + 50) },
+    { key: `batch:${issue}:${ids[i]}` });
+}
+```
+
+**Or let the worker pull.** A [schedule](/schedules/build-reminders) every minute takes the next 500 who have not been sent:
+
+```ts
+const rows = await ctx.sql`
+  update members set sending_issue = ${issue}
+  where id in (select id from members
+               where subscribed and sending_issue is distinct from ${issue}
+               limit 500 for update skip locked)
+  returning id::text`;
+```
+
+The queue never holds more than one batch, and the work moves at a steady pace.
+
+## How fast
+
+The server runs up to 8 functions per CPU at once by default, and jobs share those places with calls your app is waiting for. A thousand jobs therefore do not all start at once, and do not need to. See [order and pace](/queues/order) if the service you call has a limit.
+
+## Batches inside one job
+
+A batch job should not stop at the first bad one:
+
+```ts send-batch.ts
+export default async (req, ctx) => {
+  const { issue, ids } = await req.json();
+  const failed = [];
+  for (const id of ids) {
+    try {
+      await sendTo(issue, id, ctx);
+    } catch (error) {
+      failed.push(id);
+      console.error("send failed", id, error.message);
+    }
+  }
+  if (failed.length) await ctx.queue("send-batch", { issue, ids: failed }, { delay: 60 });
+  return { sent: ids.length - failed.length, failed: failed.length };
+};
+```
+
+`sendTo` should write down each send, so a retry of the batch skips those already done.
+
+## Know when all are done
+
+The queue does not tell you. Count in a table.
+
+**Database** → **Create table** `campaigns`: `issue` (**Text (short)**, unique), `total` (**Integer**), `done` (**Integer**, default 0), `finished_at` (**Date & time**).
+
+```ts
+// in the worker, after the send
+const [c] = await ctx.sql`
+  update campaigns set done = done + 1,
+    finished_at = case when done + 1 >= total then now() else finished_at end
+  where issue = ${issue}
+  returning done, total`;
+if (c.done === c.total) await ctx.queue("campaign-report", { issue });
+```
+
+A job that is retried after counting would count twice. Guard with a `sends` row per member (**Unique** on issue and member) and count only when the row is new:
+
+```ts
+const [row] = await ctx.sql`
+  insert into sends (id, issue, member_id)
+  values (gen_random_uuid()::text, ${issue}, ${member_id})
+  on conflict (issue, member_id) do nothing
+  returning id::text`;
+if (row) { /* count */ }
+```
+
+## Progress for a person
+
+Show `done / total` in your app. [Show progress](/queues/follow) makes it live.
+
+<CodeGroup>
+```js JavaScript
+const c = await pawabase.from("campaigns").eq("issue", issue).query().first();
+const percent = Math.round((c.done / c.total) * 100);
+```
+
+```python Python
+c = pawabase.from_("campaigns").eq("issue", issue).execute().data[0]
+percent = round(c["done"] / c["total"] * 100)
+```
+</CodeGroup>
+
+## From your server
+
+<CodeGroup>
+```js JavaScript
+for (const id of photoIds) {
+  await pawabase.functions.queue("thumbnail", { id }, { key: `thumb:${id}` });
+}
+```
+
+```python Python
+for photo_id in photo_ids:
+    pawabase.functions.queue("thumbnail", {"id": photo_id}, key=f"thumb:{photo_id}")
+```
+
+```python Python (async)
+import asyncio
+
+async def add_all(client, ids, at_once=20):
+    gate = asyncio.Semaphore(at_once)
+
+    async def one(i):
+        async with gate:
+            await client.functions.queue("thumbnail", {"id": i}, key=f"thumb:{i}")
+
+    await asyncio.gather(*(one(i) for i in ids))
+```
+</CodeGroup>
+
+Each call is one request, so hold the number in flight small. For more than a few thousand, send the list to a starter function and let it queue.
+
+## A full example
+
+Thumbnails for every photo that has none.
+
+```ts start-thumbs.ts
+export default async (req, ctx) => {
+  const rows = await ctx.sql`
+    select id::text as id from photos where thumb_key is null order by created_at limit 500`;
+  for (const p of rows) await ctx.queue("thumb", { id: p.id }, { key: `thumb:${p.id}` });
+  return { queued: rows.length };
+};
+```
+
+Run it from a schedule every five minutes. New photos are picked up on the next round, and the same photo is never queued twice because of its key. When there is nothing left, the run returns 0 and costs next to nothing.
+
+## Limits
+
+| What | How much |
+| --- | --- |
+| Waiting at once | 10,000 |
+| Time for the starter | 30 seconds |
+| Running at once | 8 per CPU by default |
+| Data of one job | 1 MB |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="429 runs are waiting">
+    **Why:** too many at once.
+
+    **What to do:** batch, or queue in pages with a delay.
+  </Accordion>
+  <Accordion title="The starter times out">
+    **Why:** it queues too much in one run.
+
+    **What to do:** use pages that queue the next page.
+  </Accordion>
+  <Accordion title="Some rows were skipped">
+    **Why:** an `offset` was used while rows changed.
+
+    **What to do:** page by the last id.
+  </Accordion>
+  <Accordion title="Progress is over 100 percent">
+    **Why:** retries counted twice.
+
+    **What to do:** count only new rows.
+  </Accordion>
+  <Accordion title="Your app feels slow meanwhile">
+    **Why:** jobs share the server with calls.
+
+    **What to do:** batch, and pace them.
+  </Accordion>
+</AccordionGroup>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Order and pace" icon="/icons/queue.svg" href="/queues/order">Go easy on a service.</Card>
+  <Card title="Show progress" icon="/icons/realtime.svg" href="/queues/follow">A moving bar.</Card>
+  <Card title="A thousand emails" icon="/icons/mail.svg" href="/queues/build-email">The whole build.</Card>
+  <Card title="Limits" icon="/icons/price.svg" href="/queues/limits">All the numbers.</Card>
+</CardGroup>

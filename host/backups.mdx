@@ -1,0 +1,252 @@
+---
+title: "Backups"
+description: "Copy everything, and bring it back."
+---
+
+A server can fail, a disk can fill, and a person can delete the wrong table. A backup is what lets you carry on. This page shows what to copy, how to do it every night, and how to prove it works. If you use [Pawabase Cloud](/cloud/backups), Cloud does this for you.
+
+## What to copy
+
+| Part | Where it is | Copy it with |
+| --- | --- | --- |
+| The database | The volume `db` | `pg_dump` |
+| Files | The volume `data`, or your S3 bucket | `tar`, or your store's own tools |
+| Secrets | `.env` | A password manager |
+
+All three. A dump without `PAWABASE_SECRET` has sealed values you cannot open. A dump without files has file records with no files.
+
+## The database
+
+<CodeGroup>
+```bash Custom format
+docker compose exec -T postgres pg_dump -U postgres -Fc pawabase > pawabase-$(date +%F).dump
+```
+
+```bash Plain SQL
+docker compose exec -T postgres pg_dump -U postgres pawabase | gzip > pawabase-$(date +%F).sql.gz
+```
+</CodeGroup>
+
+The custom format (`-Fc`) is smaller and can restore one table. Use it unless you want to read the file.
+
+A dump is taken while the server runs. It is one moment of the database, so you need not stop anything.
+
+## The files
+
+```bash
+docker run --rm -v pawabase-core_data:/data -v "$PWD":/out debian:bookworm-slim \
+  tar czf /out/files-$(date +%F).tar.gz -C /data .
+```
+
+The volume is named after your compose project: `pawabase-core_data`, or `NAME_data` if you set `NAME`. Check with `docker volume ls`.
+
+If your files are in S3, turn on the store's versioning, or copy the bucket to a second one.
+
+## Every night
+
+A script:
+
+```bash
+#!/bin/sh
+set -eu
+cd /srv/pawabase
+day=$(date +%F)
+mkdir -p backups
+docker compose exec -T postgres pg_dump -U postgres -Fc pawabase > "backups/db-$day.dump"
+docker run --rm -v pawabase-core_data:/data -v "$PWD/backups":/out debian:bookworm-slim \
+  tar czf "/out/files-$day.tar.gz" -C /data .
+find backups -type f -mtime +14 -delete
+```
+
+```
+0 2 * * * /srv/pawabase/backup.sh >> /var/log/pawabase-backup.log 2>&1
+```
+
+## Put it somewhere else
+
+A backup on the same disk is lost with it. Send it to another place: an S3 bucket, another server, or a service. For example with `rclone`:
+
+```bash
+rclone copy backups remote:pawabase-backups --max-age 48h
+```
+
+Encrypt what leaves your machine. The dump holds your people's data.
+
+```bash
+age -r "$AGE_PUBLIC_KEY" -o "db-$day.dump.age" "db-$day.dump"
+```
+
+## Restore
+
+<Steps>
+  <Step title="Get a clean server">
+    A new folder or machine with the same or a newer Pawabase version and the same `.env`.
+  </Step>
+  <Step title="Start only Postgres">
+    ```bash
+    docker compose up -d postgres
+    ```
+  </Step>
+  <Step title="Load the dump">
+    ```bash
+    docker compose exec -T postgres pg_restore -U postgres -d pawabase --clean --if-exists < db-2026-12-28.dump
+    ```
+  </Step>
+  <Step title="Put the files back">
+    ```bash
+    docker run --rm -v pawabase-core_data:/data -v "$PWD":/in debian:bookworm-slim \
+      tar xzf /in/files-2026-12-28.tar.gz -C /data
+    ```
+  </Step>
+  <Step title="Start Pawabase">
+    ```bash
+    docker compose up -d
+    ```
+  </Step>
+  <Step title="Check">
+    Sign in to Studio, open a table, open a file, sign in as a person.
+  </Step>
+</Steps>
+
+If `--clean` complains about objects that do not exist, restore into an empty database instead.
+
+## One table only
+
+```bash
+pg_restore -l db-2026-12-28.dump | grep orders      # see what is in it
+docker compose exec -T postgres createdb -U postgres scratch
+docker compose exec -T postgres pg_restore -U postgres -d scratch < db-2026-12-28.dump
+```
+
+Then copy the rows you need from `scratch` into `pawabase` with SQL. Do not restore a whole dump over live data to get one table back.
+
+## Prove it works
+
+A backup you have never restored is a hope. Once a month:
+
+1. Restore into a second folder on another port.
+2. Count rows: `select count(*) from orders;` and compare.
+3. Open one file.
+4. Delete the test copy.
+
+Note how long it takes. That is how long you would be down.
+
+## How often and how long
+
+| Data | Back up | Keep |
+| --- | --- | --- |
+| Small app | Nightly | 14 days |
+| Shop with orders | Every few hours | 30 days, and monthly for a year |
+| Before a change | Always | Until you are sure |
+
+The amount you can lose is the time since the last copy. Decide it, then set the schedule.
+
+## Limits
+
+| Thing | Note |
+| --- | --- |
+| `pg_dump` | Takes longer as data grows |
+| Point in time | Needs Postgres archiving, set up separately |
+
+## When something goes wrong
+
+<AccordionGroup>
+  <Accordion title="The dump file is very small">
+    **Why:** `pg_dump` failed and the shell still wrote a file. **What to do:** use `set -eu` and check the file with `pg_restore -l`.
+  </Accordion>
+  <Accordion title="Restore says a role does not exist">
+    **Why:** the dump names roles from the old server. **What to do:** add `--no-owner --no-privileges`.
+  </Accordion>
+  <Accordion title="Passwords of mail or sign-in services are gone">
+    **Why:** another `PAWABASE_SECRET`. **What to do:** use the one that was in `.env` when the backup was taken.
+  </Accordion>
+</AccordionGroup>
+
+## Check the dump without restoring it
+
+A quick test catches an empty or broken file the same night.
+
+```bash
+docker compose exec -T postgres pg_restore -l < backups/db-2026-12-28.dump | head -20
+```
+
+It lists what the dump holds. No list, or an error, means the file is bad.
+
+## A script that fails loudly
+
+The simple script above stops on an error but tells nobody. This one writes to a temporary name, checks the result, and only then keeps it.
+
+```bash backup.sh
+#!/bin/sh
+set -eu
+cd /srv/pawabase
+day=$(date +%F-%H%M)
+out=backups
+mkdir -p "$out"
+
+fail() { echo "backup failed: $1" >&2; rm -f "$out/.partial"; exit 1; }
+
+docker compose exec -T postgres pg_dump -U postgres -Fc pawabase > "$out/.partial" || fail dump
+docker compose exec -T postgres pg_restore -l < "$out/.partial" > /dev/null || fail check
+mv "$out/.partial" "$out/db-$day.dump"
+
+docker run --rm -v pawabase-core_data:/data -v "$PWD/$out":/out debian:bookworm-slim \
+  tar czf "/out/files-$day.tar.gz" -C /data . || fail files
+
+find "$out" -type f -mtime +14 -delete
+echo "backup ok: $day"
+```
+
+Watch for the line `backup ok` in the log, or for a fresh file. See [watching your server](/host/watch).
+
+## Send it to a bucket
+
+```bash
+rclone config          # once, add a remote called "offsite"
+rclone copy backups offsite:pawabase-backups --max-age 25h
+rclone ls offsite:pawabase-backups | tail
+```
+
+Give the key used for this only the right to add files, not to delete them. Then someone who breaks into the server cannot remove your copies. Set the bucket to delete old files itself.
+
+## Which mistake does which backup solve?
+
+| Mistake | What helps |
+| --- | --- |
+| A wrong `delete` on one table | A recent dump, restored into a scratch database |
+| The disk died | The dump and files stored elsewhere |
+| The server was broken into | Copies the server cannot delete |
+| An update broke things | The dump taken just before it |
+| `.env` was lost | The copy in your password manager |
+
+## Soft delete for everyday mistakes
+
+Restoring a backup is the heavy tool. For rows that people delete by accident, mark them deleted and keep them. See [soft delete](/database/soft-delete).
+
+## Restore onto a test port
+
+To check a backup without touching the live server, run a second copy beside it.
+
+```bash
+git clone https://github.com/Pawabase/pawabase restore-test
+cd restore-test
+cp ../pawabase/.env .
+sed -i 's/^PORT=.*/PORT=8100/; s#^PUBLIC_URL=.*#PUBLIC_URL=http://localhost:8100#' .env
+echo 'NAME=restore-test' >> .env
+docker compose up -d postgres
+docker compose exec -T postgres pg_restore -U postgres -d pawabase --clean --if-exists < ../db-2026-12-28.dump
+docker compose up -d
+```
+
+<Warning>
+A copy of your data also holds your schedules, queued jobs and mail settings. Start it with no `SMTP_URL`, and remove schedules in Studio right away, or it may send real mail and run real work. Delete it when you are done with `docker compose down -v`.
+</Warning>
+
+## Next
+
+<CardGroup cols={2}>
+  <Card title="Updates" icon="/icons/check.svg" href="/host/updates">Copy first.</Card>
+  <Card title="Move to another server" icon="/icons/import.svg" href="/host/move">With everything.</Card>
+  <Card title="Watch your server" icon="/icons/monitor.svg" href="/host/watch">Disk and health.</Card>
+  <Card title="Cloud backups" icon="/icons/database.svg" href="/cloud/backups">If Cloud runs it.</Card>
+</CardGroup>
