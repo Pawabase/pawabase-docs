@@ -37,83 +37,97 @@ We store only a hash of each token. If the table leaks, the tokens do not.
 ## 2. The function
 
 ```ts bookmarks.ts
-const json = (data, status = 200) => Response.json(data, { status });
-const fail = (status, error) => json({ error }, status);
+import { type Context, define, fail } from "@pawabase/functions";
+import * as v from "valibot";
 
-async function sha256(text) {
+const NewBookmark = v.object({
+  url: v.pipe(
+    v.string(),
+    v.url("Send a web address."),
+    v.regex(/^https?:/i, "Only http and https."),
+  ),
+  title: v.optional(v.pipe(v.string(), v.maxLength(200)), ""),
+});
+
+const Page = v.object({
+  limit: v.optional(
+    v.pipe(v.string(), v.transform(Number), v.integer(), v.minValue(1), v.maxValue(100)),
+    "20",
+  ),
+  before: v.optional(v.pipe(v.string(), v.minLength(10))),
+});
+
+async function sha256(text: string) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function who(req, ctx) {
+/** Whose token this is. Ends the call when it is nobody's. */
+async function who(req: Request, ctx: Context): Promise<string> {
   const token = req.headers.get("x-api-token") ?? "";
-  if (token.length < 20) return null;
   const [row] = await ctx.sql`
     select owner from api_tokens where hash = ${await sha256(token)} and not revoked`;
-  return row?.owner ?? null;
+  if (!row) fail(401, "bad_token", "The token is missing or unknown.");
+  return row.owner as string;
 }
 
-export default async (req, ctx) => {
-  const owner = await who(req, ctx);
-  if (!owner) return fail(401, "missing or unknown token");
+export default define.routes({
+  "GET /": {
+    query: Page,
+    async run({ query, req, ctx }) {
+      const owner = await who(req, ctx);
+      const before = query.before ?? new Date(Date.now() + 86_400_000).toISOString();
+      const rows = await ctx.sql`
+        select id::text, url, title, created_at::text from bookmarks
+        where owner = ${owner} and created_at < ${before}::timestamptz
+        order by created_at desc
+        limit ${query.limit}`;
+      return { data: rows, next: rows.length === query.limit ? rows.at(-1).created_at : null };
+    },
+  },
 
-  const url = new URL(req.url);
-  const id = url.pathname.split("/bookmarks")[1]?.replace(/^\//, "") || null;
+  "POST /": {
+    input: NewBookmark,
+    async run({ input, req, ctx }) {
+      const owner = await who(req, ctx);
+      const [row] = await ctx.sql`
+        insert into bookmarks (id, owner, url, title)
+        values (gen_random_uuid()::text, ${owner}, ${input.url}, ${input.title})
+        returning id::text, url, title, created_at::text`;
+      return Response.json(row, { status: 201 });
+    },
+  },
 
-  if (!id && req.method === "GET") {
-    const limit = Math.min(Number(url.searchParams.get("limit")) || 20, 100);
-    const before = url.searchParams.get("before") ?? new Date(Date.now() + 86_400_000).toISOString();
-    const rows = await ctx.sql`
-      select id::text, url, title, created_at::text from bookmarks
-      where owner = ${owner} and created_at < ${before}::timestamptz
-      order by created_at desc
-      limit ${limit}`;
-    return json({ data: rows, next: rows.length === limit ? rows.at(-1).created_at : null });
-  }
-
-  if (!id && req.method === "POST") {
-    const body = await req.json().catch(() => null);
-    let link;
-    try { link = new URL(body?.url); } catch { return fail(422, "url must be a web address"); }
-    if (!["http:", "https:"].includes(link.protocol)) return fail(422, "only http and https");
-    const [row] = await ctx.sql`
-      insert into bookmarks (id, owner, url, title)
-      values (gen_random_uuid()::text, ${owner}, ${link.href}, ${String(body.title ?? "").slice(0, 200)})
-      returning id::text, url, title, created_at::text`;
-    return json(row, 201);
-  }
-
-  if (id && req.method === "GET") {
+  "GET /:id": async ({ params, req, ctx }) => {
+    const owner = await who(req, ctx);
     const [row] = await ctx.sql`
       select id::text, url, title, created_at::text from bookmarks
-      where id = ${id} and owner = ${owner}`;
-    return row ? json(row) : fail(404, "not found");
-  }
+      where id = ${params.id} and owner = ${owner}`;
+    if (!row) fail(404, "not_found", "There is no such bookmark.");
+    return row;
+  },
 
-  if (id && req.method === "DELETE") {
+  "DELETE /:id": async ({ params, req, ctx }) => {
+    const owner = await who(req, ctx);
     const rows = await ctx.sql`
-      delete from bookmarks where id = ${id} and owner = ${owner} returning id::text`;
-    return rows.length ? new Response(null, { status: 204 }) : fail(404, "not found");
-  }
-
-  return fail(405, "method not allowed");
-};
+      delete from bookmarks where id = ${params.id} and owner = ${owner} returning id::text`;
+    if (!rows.length) fail(404, "not_found", "There is no such bookmark.");
+  },
+});
 ```
 
 Every query carries `owner = …`. That line is the security: with it, one caller cannot read another's row even by guessing an id.
 
-If `req.url` has a different shape on your server, log it once and adjust how you take the id:
-
-```ts
-console.log(req.url);
-```
+[`define.routes`](/functions/routes) finds the address and checks what was sent. An address or a method you did not write gets a 404 or a 405 by itself.
 
 ## 3. Make a token
 
 A function that signed-in users call, `make-token`, **SQL** on:
 
 ```ts make-token.ts
-export default async (req, ctx) => {
+import { define } from "@pawabase/functions";
+
+export default define(async (req, ctx) => {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const token = "bm_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
@@ -121,7 +135,7 @@ export default async (req, ctx) => {
   await ctx.sql`insert into api_tokens (id, owner, hash)
     values (gen_random_uuid()::text, ${ctx.user.id}, ${hex})`;
   return { token, note: "Copy it now. We cannot show it again." };
-};
+});
 ```
 
 Revoke by setting `revoked` in **Database**, or a small function of your own.
@@ -159,14 +173,14 @@ To send `x-api-token` with the SDKs, use their general request with headers, or 
 
 ## 6. Errors that help
 
-Return the same shape every time: `{ "error": "…" }` with a fitting status. Do not send database messages to callers.
+`fail` gives the same shape every time: `{ "error": "…", "message": "…" }` with a fitting status. Do not send database messages to callers.
 
 ## 7. Limit each caller
 
 ```ts
 const slot = `rate:${owner}:${Math.floor(Date.now() / 60_000)}`;
 const n = (await ctx.cache.get(slot)) ?? 0;
-if (n >= 60) return fail(429, "slow down");
+if (n >= 60) fail(429, "slow_down", "Wait a minute, then try again.");
 await ctx.cache.set(slot, n + 1, { ttl: 120 });
 ```
 
@@ -195,9 +209,9 @@ Write a short page for callers: the four paths, one example each, the errors. A 
     **What to do:** log the header's length, never its value.
   </Accordion>
   <Accordion title="Path part is missing">
-    **Why:** `req.url` differs from what the code expects.
+    **Why:** the route has no such part, or another name for it.
 
-    **What to do:** print it and adjust.
+    **What to do:** compare the names after the colon with the ones you read from `params`.
   </Accordion>
   <Accordion title="permission denied">
     **Why:** **SQL** off.

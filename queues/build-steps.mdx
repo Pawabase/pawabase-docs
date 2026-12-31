@@ -40,30 +40,36 @@ Each function takes `{ order_id }`.
 ## 3. Reserve
 
 ```ts step-reserve.ts
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  const o = await ctx.admin.from("orders").get(order_id);
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
 
-  if (o.step === "paid") {
-    const [ok] = await ctx.sql`
-      with take as (
-        update stock set left_count = left_count - ${o.qty}
-        where sku = ${o.sku} and left_count >= ${o.qty}
-          and exists (select 1 from orders where id = ${order_id} and step = 'paid')
-        returning sku
-      )
-      update orders set step = 'reserved'
-      where id = ${order_id} and step = 'paid' and exists (select 1 from take)
-      returning id::text`;
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    const o = await ctx.admin.from("orders").get(order_id);
 
-    if (!ok) {
-      await ctx.queue("step-refund", { order_id }, { key: `refund:${order_id}` });
-      return { out_of_stock: true };
+    if (o.step === "paid") {
+      const [ok] = await ctx.sql`
+        with take as (
+          update stock set left_count = left_count - ${o.qty}
+          where sku = ${o.sku} and left_count >= ${o.qty}
+            and exists (select 1 from orders where id = ${order_id} and step = 'paid')
+          returning sku
+        )
+        update orders set step = 'reserved'
+        where id = ${order_id} and step = 'paid' and exists (select 1 from take)
+        returning id::text`;
+
+      if (!ok) {
+        await ctx.queue("step-refund", { order_id }, { key: `refund:${order_id}` });
+        return { out_of_stock: true };
+      }
     }
-  }
-  await ctx.queue("step-invoice", { order_id }, { key: `invoice:${order_id}` });
-  return { reserved: true };
-};
+    await ctx.queue("step-invoice", { order_id }, { key: `invoice:${order_id}` });
+    return { reserved: true };
+  },
+});
 ```
 
 The stock goes down and the step moves in one statement, so a retry cannot take it twice.
@@ -73,15 +79,21 @@ The stock goes down and the step moves in one statement, so a retry cannot take 
 Invoice numbers must have no doubles. In **SQL editor** with **Allow writes**, once: `create sequence invoice_seq;`
 
 ```ts step-invoice.ts
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  await ctx.sql`
-    update orders set invoice_no = 'INV-' || lpad(nextval('invoice_seq')::text, 6, '0'),
-                      step = 'invoiced'
-    where id = ${order_id} and step = 'reserved'`;
-  await ctx.queue("step-warehouse", { order_id }, { key: `warehouse:${order_id}`, retries: 10 });
-  return { ok: true };
-};
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
+
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    await ctx.sql`
+      update orders set invoice_no = 'INV-' || lpad(nextval('invoice_seq')::text, 6, '0'),
+                        step = 'invoiced'
+      where id = ${order_id} and step = 'reserved'`;
+    await ctx.queue("step-warehouse", { order_id }, { key: `warehouse:${order_id}`, retries: 10 });
+    return { ok: true };
+  },
+});
 ```
 
 ## 5. Warehouse
@@ -89,42 +101,54 @@ export default async (req, ctx) => {
 The slow, unreliable part. Give it many retries and send the order's own id so a repeat is harmless.
 
 ```ts step-warehouse.ts
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  const o = await ctx.admin.from("orders").get(order_id);
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
 
-  if (o.step === "invoiced") {
-    const res = await fetch(`${ctx.env.WAREHOUSE_URL}/orders`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": order_id },
-      body: JSON.stringify({ ref: o.invoice_no, sku: o.sku, qty: o.qty }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw new Error(`warehouse ${res.status}`);
-    await ctx.sql`update orders set step = 'sent_to_warehouse' where id = ${order_id} and step = 'invoiced'`;
-  }
-  await ctx.queue("step-mail", { order_id }, { key: `mail:${order_id}` });
-  return { ok: true };
-};
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    const o = await ctx.admin.from("orders").get(order_id);
+
+    if (o.step === "invoiced") {
+      const res = await fetch(`${ctx.env.WAREHOUSE_URL}/orders`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": order_id },
+        body: JSON.stringify({ ref: o.invoice_no, sku: o.sku, qty: o.qty }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`warehouse ${res.status}`);
+      await ctx.sql`update orders set step = 'sent_to_warehouse' where id = ${order_id} and step = 'invoiced'`;
+    }
+    await ctx.queue("step-mail", { order_id }, { key: `mail:${order_id}` });
+    return { ok: true };
+  },
+});
 ```
 
 ## 6. Mail
 
 ```ts step-mail.ts
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  const o = await ctx.admin.from("orders").get(order_id);
-  if (o.step === "done") return { skipped: true };
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
 
-  const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
-    method: "POST",
-    headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
-    body: JSON.stringify({ to: o.email, subject: `Your order ${o.invoice_no}`, text: "It is on its way." }),
-  });
-  if (!res.ok) throw new Error(`mail ${res.status}`);
-  await ctx.sql`update orders set step = 'done' where id = ${order_id}`;
-  return { done: true };
-};
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    const o = await ctx.admin.from("orders").get(order_id);
+    if (o.step === "done") return { skipped: true };
+
+    const res = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+      method: "POST",
+      headers: { apikey: ctx.env.PAWABASE_SECRET_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ to: o.email, subject: `Your order ${o.invoice_no}`, text: "It is on its way." }),
+    });
+    if (!res.ok) throw new Error(`mail ${res.status}`);
+    await ctx.sql`update orders set step = 'done' where id = ${order_id}`;
+    return { done: true };
+  },
+});
 ```
 
 ## 7. The way back
@@ -132,16 +156,22 @@ export default async (req, ctx) => {
 Some failures mean undo, not retry.
 
 ```ts step-refund.ts
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  const [o] = await ctx.sql`
-    update orders set step = 'refunded' where id = ${order_id} and step = 'paid'
-    returning email`;
-  if (!o) return { skipped: true };
-  // call your payment service with idempotency-key refund-<order_id>
-  await ctx.admin.from("order_log").create({ order_id, what: "refunded: no stock" });
-  return { refunded: true };
-};
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
+
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    const [o] = await ctx.sql`
+      update orders set step = 'refunded' where id = ${order_id} and step = 'paid'
+      returning email`;
+    if (!o) return { skipped: true };
+    // call your payment service with idempotency-key refund-<order_id>
+    await ctx.admin.from("order_log").create({ order_id, what: "refunded: no stock" });
+    return { refunded: true };
+  },
+});
 ```
 
 ## 8. Start it

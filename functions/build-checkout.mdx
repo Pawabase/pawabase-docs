@@ -210,24 +210,28 @@ curl -X POST "$PAWABASE_URL/rest/v1/products" \
 
 ## 2. Read the cart
 
-Start the function with what may come in. [Zod](https://zod.dev) says what a cart looks like, and `tidy` puts two lines of the same product together.
+Start the function with what may come in. [Valibot](https://valibot.dev) says what a cart looks like, and `tidy` puts two lines of the same product together.
 
 ```ts checkout.ts
-import { z } from "zod";
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
 
-const Items = z
-  .array(z.object({ product_id: z.uuid(), quantity: z.number().int().min(1).max(20) }))
-  .min(1)
-  .max(50);
+const Items = v.pipe(
+  v.array(
+    v.object({
+      product_id: v.pipe(v.string(), v.uuid()),
+      quantity: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(20)),
+    }),
+  ),
+  v.minLength(1, "Your cart is empty."),
+  v.maxLength(50),
+);
 
-const Order = z.object({
-  key: z.string().min(8).max(100),
-  address: z.string().trim().min(5).max(500),
+const Order = v.object({
+  key: v.pipe(v.string(), v.minLength(8), v.maxLength(100)),
+  address: v.pipe(v.string(), v.trim(), v.minLength(5, "Where should it go?"), v.maxLength(500)),
   items: Items,
 });
-
-const no = (status, error, message, details) =>
-  Response.json({ error, message, details }, { status });
 
 /** One line for each product, however often it is in the cart. */
 function tidy(items) {
@@ -352,48 +356,48 @@ Two presses in the same instant both find nothing. Then both try to place it, an
 ## 6. Put it together
 
 ```ts checkout.ts
-export default async (req, ctx) => {
-  if (req.method !== "POST") return no(405, "use_post", "Send a POST.");
-
-  const body = await req.json().catch(() => null);
-  const [, first, second] = ctx.path.split("/");
-
+export default define.routes({
   // POST /functions/v1/checkout/quote
-  if (first === "quote") {
-    const items = Items.safeParse(body?.items);
-    if (!items.success) return no(422, "invalid_cart", "This cart cannot be read.", items.error.issues);
-    return price(tidy(items.data), ctx);
-  }
+  "POST /quote": {
+    input: v.object({ items: Items }),
+    run: ({ input, ctx }) => price(tidy(input.items), ctx),
+  },
 
   // POST /functions/v1/checkout/{id}/cancel
-  if (second === "cancel") return cancel(first, ctx);
-  if (first) return no(404, "not_found", "There is nothing here.");
+  "POST /:id/cancel": {
+    access: "signed_in",
+    run: ({ params, ctx }) => cancel(params.id, ctx),
+  },
 
   // POST /functions/v1/checkout
-  const asked = Order.safeParse(body);
-  if (!asked.success) return no(422, "invalid_order", "This order cannot be read.", asked.error.issues);
-  const order = { ...asked.data, items: tidy(asked.data.items) };
+  "POST /": {
+    input: Order,
+    access: "signed_in",
+    async run({ input, ctx }) {
+      const order = { ...input, items: tidy(input.items) };
 
-  const before = await already(order.key, ctx);
-  if (before) return before;
+      const before = await already(order.key, ctx);
+      if (before) return before;
 
-  let placed;
-  try {
-    placed = await place(order, ctx);
-  } catch (error) {
-    const twin = await already(order.key, ctx); // the other press won
-    if (twin) return twin;
-    throw error;
-  }
+      let placed;
+      try {
+        placed = await place(order, ctx);
+      } catch (error) {
+        const twin = await already(order.key, ctx); // the other press won
+        if (twin) return twin;
+        throw error;
+      }
 
-  if (!placed) {
-    const { problems } = await price(order.items, ctx);
-    return no(409, "out_of_stock", "Something in your cart just sold out.", problems);
-  }
+      if (!placed) {
+        const { problems } = await price(order.items, ctx);
+        fail(409, "out_of_stock", "Something in your cart just sold out.", problems);
+      }
 
-  await ctx.queue("send-receipt", { order_id: placed.id }, { key: `receipt:${placed.id}` });
-  return Response.json(placed, { status: 201 });
-};
+      await ctx.queue("send-receipt", { order_id: placed.id }, { key: `receipt:${placed.id}` });
+      return Response.json(placed, { status: 201 });
+    },
+  },
+});
 ```
 
 A new order answers `201`, one that was there already `200`. The app can treat both as success.
@@ -404,7 +408,7 @@ An order that is still new can be taken back, and its stock returns. The status 
 
 ```ts checkout.ts
 async function cancel(id, ctx) {
-  if (!z.uuid().safeParse(id).success) return no(404, "not_found", "There is no such order.");
+  if (!v.is(v.pipe(v.string(), v.uuid()), id)) fail(404, "not_found", "There is no such order.");
 
   const [order] = await ctx.sql`
     with gone as (
@@ -423,7 +427,7 @@ async function cancel(id, ctx) {
     )
     select id::text from gone`;
 
-  if (!order) return no(409, "too_late", "This order cannot be cancelled any more.");
+  if (!order) fail(409, "too_late", "This order cannot be cancelled any more.");
   return { id: order.id, status: "cancelled" };
 }
 ```
@@ -435,41 +439,47 @@ All the parts of `checkout.ts` can go in one file. If you like them apart, a fun
 The order is safe before the mail is written. If the mail service is down, `send-receipt` throws and the queue tries it again. The buyer waited for none of it.
 
 ```ts send-receipt.ts
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
+
 const naira = (kobo) =>
   `₦${(kobo / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
 
 const safe = (text) =>
   String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
-  const order = await ctx.admin.from("orders").get(order_id);
-  if (!order.email) return; // somebody without an address
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
+    const order = await ctx.admin.from("orders").get(order_id);
+    if (!order.email) return; // somebody without an address
 
-  const { data: lines } = await ctx.admin.from("order_items").eq("order_id", order_id).perPage(100);
+    const { data: lines } = await ctx.admin.from("order_items").eq("order_id", order_id).perPage(100);
 
-  const rows = lines
-    .map((l) => `<tr><td>${l.quantity} × ${safe(l.name)}</td><td align="right">${naira(l.price * l.quantity)}</td></tr>`)
-    .join("");
+    const rows = lines
+      .map((l) => `<tr><td>${l.quantity} × ${safe(l.name)}</td><td align="right">${naira(l.price * l.quantity)}</td></tr>`)
+      .join("");
 
-  const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
-    method: "POST",
-    headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
-    body: JSON.stringify({
-      to: order.email,
-      subject: `Your order for ${naira(order.total)}`,
-      html: `<h1>Thank you</h1><table>${rows}</table>
-             <p><b>Total ${naira(order.total)}</b></p><p>It goes to ${safe(order.address)}.</p>`,
-      text: [
-        "Thank you.",
-        ...lines.map((l) => `${l.quantity} x ${l.name}: ${naira(l.price * l.quantity)}`),
-        `Total ${naira(order.total)}`,
-      ].join("\n"),
-    }),
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!sent.ok) throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
-};
+    const sent = await fetch(`${ctx.env.PAWABASE_URL}/mail/v1/send`, {
+      method: "POST",
+      headers: { apikey: ctx.env.SERVER_KEY, "content-type": "application/json" },
+      body: JSON.stringify({
+        to: order.email,
+        subject: `Your order for ${naira(order.total)}`,
+        html: `<h1>Thank you</h1><table>${rows}</table>
+               <p><b>Total ${naira(order.total)}</b></p><p>It goes to ${safe(order.address)}.</p>`,
+        text: [
+          "Thank you.",
+          ...lines.map((l) => `${l.quantity} x ${l.name}: ${naira(l.price * l.quantity)}`),
+          `Total ${naira(order.total)}`,
+        ].join("\n"),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!sent.ok) throw new Error(`Mail said ${sent.status}: ${await sent.text()}`);
+  },
+});
 ```
 
 - **`SERVER_KEY`** is a secret key of your project that you save as [a variable](/functions/secrets). A function cannot send mail through `ctx.admin`, so it asks from outside. Make a key for this alone, and you can take it away alone.
@@ -483,7 +493,9 @@ Would you rather change the words without touching code? Keep them in [a templat
 Someone fills a cart, orders the last bag and walks away. Every five minutes, orders that are still new after half an hour are closed, and the stock is there again.
 
 ```ts release-orders.ts
-export default async (req, ctx) => {
+import { define } from "@pawabase/functions";
+
+export default define(async (req, ctx) => {
   const gone = await ctx.sql`
     with gone as (
       update orders set status = 'expired'
@@ -502,7 +514,7 @@ export default async (req, ctx) => {
     select id::text from gone`;
 
   if (gone.length) console.log(`Gave back the stock of ${gone.length} orders`);
-};
+});
 ```
 
 Leave this one out if people pay on delivery. Then `new` is a fine state to be in for days.
@@ -549,7 +561,7 @@ Save the key for mail, send the three functions, and start the clock.
     On the **Settings** tab, switch on **SQL**.
   </Step>
   <Step title="Check the packages">
-    Studio finds packages from the imports. To keep `zod@4.6.7`, press **Change** under **Packages**.
+    Studio finds packages from the imports. To keep a version of `valibot`, press **Change** under **Packages**.
   </Step>
   <Step title="Add the schedule">
     Open `release-orders` in **Functions**, go to **Triggers** and press **New trigger**. Choose **By the clock**, and under **Runs** choose **Every few minutes** (`5m`). Press **Save**.
@@ -562,14 +574,14 @@ import { readFile } from "node:fs/promises";
 const deploy = async (name, settings) =>
 await deploy("send-receipt", { access: ["nobody"], admin: true });
 await deploy("release-orders", { access: ["nobody"], sql: true });
-await deploy("checkout", { access: "signed_in", sql: true, packages: { zod: "4.6.7" } });
+await deploy("checkout", { access: "signed_in", sql: true });
 ```
 
 ```python Python
 from pathlib import Path
 deploy("send-receipt", access=["nobody"], admin=True)
 deploy("release-orders", access=["nobody"], sql=True)
-deploy("checkout", access="signed_in", sql=True, packages={"zod": "4.6.7"})
+deploy("checkout", access="signed_in", sql=True)
 ```
 </CodeGroup>
 
@@ -813,7 +825,9 @@ Take `coalesce((select worth from voucher), 0)` off the total. When the order fa
 Turn on `events` for `products` and start this one with the event `products.updated`:
 
 ```ts low-stock.ts
-export default async (req, ctx) => {
+import { define } from "@pawabase/functions";
+
+export default define(async (req, ctx) => {
   const { record, previous } = ctx.event.data;
   if (record.stock > 3 || previous.stock <= 3) return; // only when it passes the line
 
@@ -823,7 +837,7 @@ export default async (req, ctx) => {
     body: JSON.stringify({ text: `Only ${record.stock} left of ${record.name}` }),
   });
   if (!sent.ok) throw new Error(`The chat said ${sent.status}`);
-};
+});
 ```
 
 ### Take the money
@@ -871,7 +885,8 @@ What it can answer:
 | 401 | `not_signed_in` | Nobody is signed in |
 | 409 | `out_of_stock` | `details` says which lines |
 | 409 | `too_late` | It is paid, sent or cancelled already |
-| 422 | `invalid_order`, `invalid_cart` | `details` says what is wrong with it |
+| 404 | `not_found` | There is nothing at that address, or no such order |
+| 422 | `validation_failed` | `details` names each field that is wrong |
 
 ## Limits
 

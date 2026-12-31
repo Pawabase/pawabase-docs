@@ -51,37 +51,48 @@ This says: no two bookings of one room may share time, unless one is cancelled. 
 `book`, **Signed-in users**, **SQL** on.
 
 ```ts book.ts
-export default async (req, ctx) => {
-  const { room_id, starts_at, hours } = await req.json();
-  const start = new Date(starts_at);
-  if (Number.isNaN(start.getTime()) || start < new Date()) {
-    return Response.json({ error: "Pick a time in the future." }, { status: 422 });
-  }
-  if (!Number.isInteger(hours) || hours < 1 || hours > 4) {
-    return Response.json({ error: "1 to 4 hours." }, { status: 422 });
-  }
-  const end = new Date(start.getTime() + hours * 3_600_000);
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
 
-  // free holds that ran out
-  await ctx.sql`
-    update bookings set state = 'cancelled'
-    where state = 'held' and held_until < now() and room_id = ${room_id}`;
-
-  try {
-    const [row] = await ctx.sql`
-      insert into bookings (id, room_id, user_id, starts_at, ends_at, state, held_until)
-      values (gen_random_uuid()::text, ${room_id}, ${ctx.user.id},
-              ${start.toISOString()}::timestamptz, ${end.toISOString()}::timestamptz,
-              'held', now() + interval '15 minutes')
-      returning id::text, held_until::text`;
-    return Response.json(row, { status: 201 });
-  } catch (error) {
-    if (String(error.message).includes("bookings_no_overlap")) {
-      return Response.json({ error: "That time is taken." }, { status: 409 });
+export default define({
+  input: v.object({
+    room_id: v.string(),
+    starts_at: v.string(),
+    hours: v.number(),
+  }),
+  access: "signed_in",
+  async run({ input, ctx }) {
+    const { room_id, starts_at, hours } = input;
+    const start = new Date(starts_at);
+    if (Number.isNaN(start.getTime()) || start < new Date()) {
+      fail(422, "invalid_input", "Pick a time in the future.");
     }
-    throw error;
-  }
-};
+    if (!Number.isInteger(hours) || hours < 1 || hours > 4) {
+      fail(422, "invalid_input", "1 to 4 hours.");
+    }
+    const end = new Date(start.getTime() + hours * 3_600_000);
+
+    // free holds that ran out
+    await ctx.sql`
+      update bookings set state = 'cancelled'
+      where state = 'held' and held_until < now() and room_id = ${room_id}`;
+
+    try {
+      const [row] = await ctx.sql`
+        insert into bookings (id, room_id, user_id, starts_at, ends_at, state, held_until)
+        values (gen_random_uuid()::text, ${room_id}, ${ctx.user.id},
+                ${start.toISOString()}::timestamptz, ${end.toISOString()}::timestamptz,
+                'held', now() + interval '15 minutes')
+        returning id::text, held_until::text`;
+      return Response.json(row, { status: 201 });
+    } catch (error) {
+      if (String(error.message).includes("bookings_no_overlap")) {
+        fail(409, "conflict", "That time is taken.");
+      }
+      throw error;
+    }
+  },
+});
 ```
 
 No "is it free?" query comes before the insert. Such a check is out of date the moment it ends. The insert itself is the question.
@@ -91,16 +102,22 @@ No "is it free?" query comes before the insert. Such a check is out of date the 
 Called by your payment webhook.
 
 ```ts confirm-booking.ts
-export default async (req, ctx) => {
-  const { id } = await req.json();
-  const [row] = await ctx.sql`
-    update bookings set state = 'confirmed', held_until = null
-    where id = ${id} and state = 'held' and held_until > now()
-    returning id::text, user_id`;
-  if (!row) return Response.json({ error: "hold ran out" }, { status: 409 });
-  await ctx.queue("send-booking-mail", { id }, { key: `booked:${id}` });
-  return { confirmed: true };
-};
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
+
+export default define({
+  input: v.object({ id: v.string() }),
+  async run({ input, ctx }) {
+    const { id } = input;
+    const [row] = await ctx.sql`
+      update bookings set state = 'confirmed', held_until = null
+      where id = ${id} and state = 'held' and held_until > now()
+      returning id::text, user_id`;
+    if (!row) fail(409, "conflict", "Hold ran out.");
+    await ctx.queue("send-booking-mail", { id }, { key: `booked:${id}` });
+    return { confirmed: true };
+  },
+});
 ```
 
 A payment that arrives after the hold ran out gets 409: refund it, or try to book again if the time is still free.
@@ -108,34 +125,47 @@ A payment that arrives after the hold ran out gets 409: refund it, or try to boo
 ## 5. Cancel
 
 ```ts cancel-booking.ts
-export default async (req, ctx) => {
-  const { id } = await req.json();
-  const [row] = await ctx.sql`
-    update bookings set state = 'cancelled'
-    where id = ${id} and user_id = ${ctx.user.id}
-      and state <> 'cancelled' and starts_at > now() + interval '2 hours'
-    returning id::text`;
-  if (!row) return Response.json({ error: "cannot cancel this" }, { status: 409 });
-  return { cancelled: true };
-};
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
+
+export default define({
+  input: v.object({ id: v.string() }),
+  access: "signed_in",
+  async run({ input, ctx }) {
+    const { id } = input;
+    const [row] = await ctx.sql`
+      update bookings set state = 'cancelled'
+      where id = ${id} and user_id = ${ctx.user.id}
+        and state <> 'cancelled' and starts_at > now() + interval '2 hours'
+      returning id::text`;
+    if (!row) fail(409, "conflict", "Cannot cancel this.");
+    return { cancelled: true };
+  },
+});
 ```
 
 ## 6. Free times
 
 ```ts free-times.ts
-export default async (req, ctx) => {
-  const { room_id, day } = await req.json();
-  return ctx.sql`
-    select h::text as starts_at
-    from generate_series(${day}::date + time '09:00', ${day}::date + time '20:00', interval '1 hour') h
-    where not exists (
-      select 1 from bookings b
-      where b.room_id = ${room_id} and b.state <> 'cancelled'
-        and (b.state = 'confirmed' or b.held_until > now())
-        and tstzrange(b.starts_at, b.ends_at)
-            && tstzrange(h at time zone 'Africa/Lagos', (h + interval '1 hour') at time zone 'Africa/Lagos'))
-    order by h`;
-};
+import { define } from "@pawabase/functions";
+import * as v from "valibot";
+
+export default define({
+  input: v.object({ room_id: v.string(), day: v.string() }),
+  async run({ input, ctx }) {
+    const { room_id, day } = input;
+    return ctx.sql`
+      select h::text as starts_at
+      from generate_series(${day}::date + time '09:00', ${day}::date + time '20:00', interval '1 hour') h
+      where not exists (
+        select 1 from bookings b
+        where b.room_id = ${room_id} and b.state <> 'cancelled'
+          and (b.state = 'confirmed' or b.held_until > now())
+          and tstzrange(b.starts_at, b.ends_at)
+              && tstzrange(h at time zone 'Africa/Lagos', (h + interval '1 hour') at time zone 'Africa/Lagos'))
+      order by h`;
+  },
+});
 ```
 
 The list is a help to the person. It can be stale, which is why `book` still refuses overlaps.
