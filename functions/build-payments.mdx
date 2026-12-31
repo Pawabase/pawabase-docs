@@ -153,7 +153,8 @@ Leave out the service you do not use. Once saved, only their names can be read b
 The order is read as the person who calls, so somebody else's order is simply not found. The amount comes from the order.
 
 ```ts start-payment.ts
-const no = (status, error, message) => Response.json({ error, message }, { status });
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
 
 /** Asks a service, and throws with its own words when it says no. */
 async function ask(url, init) {
@@ -203,37 +204,44 @@ const start = {
   },
 };
 
-export default async (req, ctx) => {
-  const { order_id, provider = "paystack" } = await req.json().catch(() => ({}));
-  if (!Object.hasOwn(start, provider)) return no(422, "unknown_provider", "Choose paystack or stripe.");
-  if (!order_id) return no(422, "order_missing", "Say which order.");
+export default define({
+  input: v.object({
+    order_id: v.string(),
+    provider: v.optional(v.string(), "paystack"),
+  }),
+  access: "signed_in",
+  async run({ input, ctx }) {
+    const { order_id, provider } = input;
+    if (!Object.hasOwn(start, provider)) fail(422, "unknown_provider", "Choose paystack or stripe.");
+    if (!order_id) fail(422, "order_missing", "Say which order.");
 
-  const order = await ctx.pawabase.from("orders").maybeGet(order_id); // theirs, or null
-  if (!order) return no(404, "not_found", "There is no such order.");
-  if (order.status !== "new") return no(409, "not_payable", `This order is ${order.status}.`);
+    const order = await ctx.pawabase.from("orders").maybeGet(order_id); // theirs, or null
+    if (!order) fail(404, "not_found", "There is no such order.");
+    if (order.status !== "new") fail(409, "not_payable", `This order is ${order.status}.`);
 
-  const email = order.email ?? ctx.user.email;
-  if (!email) return no(422, "email_missing", "Add an email address first.");
+    const email = order.email ?? ctx.user.email;
+    if (!email) fail(422, "email_missing", "Add an email address first.");
 
-  const payment = {
-    reference: `${order.id.slice(0, 8)}-${crypto.randomUUID()}`,
-    amount: order.total,
-    currency: "NGN",
-  };
-  await ctx.admin.from("payments").create({
-    ...payment,
-    order_id: order.id,
-    owner_id: ctx.user.id,
-    provider,
-  });
+    const payment = {
+      reference: `${order.id.slice(0, 8)}-${crypto.randomUUID()}`,
+      amount: order.total,
+      currency: "NGN",
+    };
+    await ctx.admin.from("payments").create({
+      ...payment,
+      order_id: order.id,
+      owner_id: ctx.user.id,
+      provider,
+    });
 
-  const { pay_at, provider_id } = await start[provider]({ ...payment, email, order_id: order.id }, ctx.env);
+    const { pay_at, provider_id } = await start[provider]({ ...payment, email, order_id: order.id }, ctx.env);
 
-  const row = await ctx.admin.from("payments").eq("reference", payment.reference).first();
-  await ctx.admin.from("payments").update(row.id, { provider_id });
+    const row = await ctx.admin.from("payments").eq("reference", payment.reference).first();
+    await ctx.admin.from("payments").update(row.id, { provider_id });
 
-  return { pay_at, reference: payment.reference };
-};
+    return { pay_at, reference: payment.reference };
+  },
+});
 ```
 
 The payment is written down **before** the service is asked. If something breaks between the two, you have a payment that nobody paid, which does no harm. The other way round, somebody could pay for something you know nothing about.
@@ -355,7 +363,9 @@ async function refunded({ reference, provider_id }, ctx) {
 And the front door:
 
 ```ts settle-payments.ts
-export default async (req, ctx) => {
+import { define } from "@pawabase/functions";
+
+export default define(async (req, ctx) => {
   if (ctx.trigger.kind === "schedule") return lookForLost(ctx);
 
   const said = read[ctx.event.source]?.(ctx.event);
@@ -363,7 +373,7 @@ export default async (req, ctx) => {
 
   const result = said.did === "paid" ? await paid(said, ctx) : await refunded(said, ctx);
   console.log(ctx.event.source, ctx.event.type, said.reference ?? said.provider_id, result);
-};
+});
 ```
 
 `ctx.event.source` is the name of the webhook. In the next step you call them `paystack` and `stripe`.
@@ -629,11 +639,13 @@ def pay(order_id: str, authorization: str = Header()):
 
 ```ts pack-order.ts
 // Started by the event order.paid
-export default async (req, ctx) => {
+import { define } from "@pawabase/functions";
+
+export default define(async (req, ctx) => {
   const { order_id } = ctx.event.data;
   await ctx.admin.from("packing_list").create({ order_id });
   await ctx.queue("send-receipt", { order_id }, { key: `paid:${order_id}` });
-};
+});
 ```
 
 <Steps>
@@ -651,44 +663,48 @@ Give `payment.needs_help` a listener too, one that writes to a person. Those are
 Only staff may, and the status stops two of them from doing it at once.
 
 ```ts refund-order.ts
-const no = (status, error, message) => Response.json({ error, message }, { status });
+import { define, fail } from "@pawabase/functions";
+import * as v from "valibot";
 
-export default async (req, ctx) => {
-  const { order_id } = await req.json();
+export default define({
+  input: v.object({ order_id: v.string() }),
+  async run({ input, ctx }) {
+    const { order_id } = input;
 
-  // Whoever gets the row does the refund
-  const [payment] = await ctx.sql`
-    update payments set status = 'refunding'
-    where order_id = ${order_id} and status = 'paid'
-    returning id::text, reference, provider, provider_id, amount`;
-  if (!payment) return no(409, "nothing_to_refund", "This order has no payment that can go back.");
+    // Whoever gets the row does the refund
+    const [payment] = await ctx.sql`
+      update payments set status = 'refunding'
+      where order_id = ${order_id} and status = 'paid'
+      returning id::text, reference, provider, provider_id, amount`;
+    if (!payment) fail(409, "nothing_to_refund", "This order has no payment that can go back.");
 
-  const answer =
-    payment.provider === "paystack"
-      ? await fetch("https://api.paystack.co/refund", {
-          method: "POST",
-          headers: { authorization: `Bearer ${ctx.env.PAYSTACK_SECRET_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({ transaction: payment.reference }),
-          signal: AbortSignal.timeout(15_000),
-        })
-      : await fetch("https://api.stripe.com/v1/refunds", {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${ctx.env.STRIPE_SECRET_KEY}`,
-            "content-type": "application/x-www-form-urlencoded",
-            "idempotency-key": `refund-${payment.reference}`,
-          },
-          body: new URLSearchParams({ payment_intent: payment.provider_id }).toString(),
-          signal: AbortSignal.timeout(15_000),
-        });
+    const answer =
+      payment.provider === "paystack"
+        ? await fetch("https://api.paystack.co/refund", {
+            method: "POST",
+            headers: { authorization: `Bearer ${ctx.env.PAYSTACK_SECRET_KEY}`, "content-type": "application/json" },
+            body: JSON.stringify({ transaction: payment.reference }),
+            signal: AbortSignal.timeout(15_000),
+          })
+        : await fetch("https://api.stripe.com/v1/refunds", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${ctx.env.STRIPE_SECRET_KEY}`,
+              "content-type": "application/x-www-form-urlencoded",
+              "idempotency-key": `refund-${payment.reference}`,
+            },
+            body: new URLSearchParams({ payment_intent: payment.provider_id }).toString(),
+            signal: AbortSignal.timeout(15_000),
+          });
 
-  if (!answer.ok) {
-    console.error("Refund refused", payment.reference, answer.status, await answer.text());
-    await ctx.sql`update payments set status = 'paid' where id = ${payment.id} and status = 'refunding'`;
-    return no(502, "refund_refused", "The payment service said no. Look at the logs.");
-  }
-  return { status: "refunding", amount: payment.amount };
-};
+    if (!answer.ok) {
+      console.error("Refund refused", payment.reference, answer.status, await answer.text());
+      await ctx.sql`update payments set status = 'paid' where id = ${payment.id} and status = 'refunding'`;
+      fail(502, "refund_refused", "The payment service said no. Look at the logs.");
+    }
+    return { status: "refunding", amount: payment.amount };
+  },
+});
 ```
 
 Deploy it with `access: ["staff"]` and `sql: true`. When the money has gone back, the service sends a message, and `settle-payments` sets `refunded`.
